@@ -7,6 +7,7 @@ import { useWorkspaceStore } from "../state/workspaceStore";
 import { useEditorStore } from "../state/editorStore";
 import { usePreviewStore } from "../state/previewStore";
 import { useLayoutStore } from "../state/layoutStore";
+import { useOutputStore } from "../state/outputStore";
 import { readFile } from "../lib/ipc";
 import { languageForPath } from "../lib/language";
 import { isImagePath, isPdfPath } from "../lib/fileTypes";
@@ -49,6 +50,21 @@ export function useOpenFileBridge(): void {
       return;
     }
 
+    const reveal = () => {
+      if (!position) return;
+      useLayoutStore.getState().setEditorPreview(false);
+      useEditorStore.getState().setPendingReveal(path, position.line, position.column ?? 1);
+    };
+    // An existing buffer is authoritative, including unsaved changes and
+    // files deleted on disk. Avoid rereading it to navigate to another match.
+    const editor = useEditorStore.getState();
+    if (editor.docs.some((d) => d.path === path)) {
+      editor.setActive(path);
+      reveal();
+      useWorkspaceStore.getState().clearPendingOpen();
+      return;
+    }
+
     // `superseded` (not "cancelled"): when a newer open request lands while
     // this read is in flight, the resolved file must STILL open — it just must
     // not steal the active tab or clear the newer request's pending state.
@@ -74,16 +90,13 @@ export function useOpenFileBridge(): void {
           language: languageForPath(path),
           activate: !superseded,
         });
-        if (!superseded && position) {
-          useEditorStore
-            .getState()
-            .setPendingReveal(path, position.line, position.column ?? 1);
-        }
+        if (!superseded) reveal();
       } catch (e) {
         // A workspace switch invalidates this request; errors from its old path
         // are no longer actionable and should not pollute the current workspace.
         if (!workspaceInvalidated) {
-          console.error("Failed to open", path, e);
+          useOutputStore.getState().append(`Failed to open ${path}: ${String(e)}`);
+          useLayoutStore.getState().showBottomTab("output");
         }
       } finally {
         unwatchWorkspace();

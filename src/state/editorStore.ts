@@ -13,7 +13,10 @@ import { languageForPath } from "../lib/language";
 
 export type EditorDocKind = "text" | "pdf" | "image";
 
+let nextDocumentId = 0;
 export interface EditorDoc {
+  /** Stable across edits, unique across close/reopen even at the same path. */
+  readonly instanceId: number;
   path: string;
   name: string;
   content: string;
@@ -66,6 +69,13 @@ export function flushPendingEdits(): void {
   pendingEditsFlusher?.();
 }
 
+// The lazy Monaco host owns the model -> LSP URI mapping and may have a
+// debounced edit to send first. Every successful editor write calls markSaved.
+let savedListener: ((path: string, text: string) => void) | null = null;
+export function setDocumentSavedListener(listener: typeof savedListener): void {
+  savedListener = listener;
+}
+
 /**
  * Native yes/no confirmation via the dialog plugin. `window.confirm` is
  * unreliable in Tauri WebViews (can return immediately / render oddly), so use
@@ -88,7 +98,9 @@ export async function confirmDiscard(path: string): Promise<boolean> {
   flushPendingEdits();
   const doc = useEditorStore.getState().docs.find((d) => d.path === path);
   if (!doc || !isDirty(doc)) return true;
-  return askDiscard(`Discard unsaved changes to ${doc.name}?`);
+  if (!(await askDiscard(`Discard unsaved changes to ${doc.name}?`))) return false;
+  flushPendingEdits();
+  return useEditorStore.getState().docs.includes(doc);
 }
 
 /** The doc whose path matches activePath, or null when none is active. */
@@ -167,27 +179,32 @@ async function closeDocs(
   pathsToClose: string[],
 ): Promise<void> {
   // Sequential prompts (one native dialog at a time, in tab order).
-  const confirmed: string[] = [];
-  for (const path of pathsToClose) {
-    if (await confirmDiscard(path)) confirmed.push(path);
+  flushPendingEdits();
+  const targets = new Set(pathsToClose);
+  const closing = new Set<EditorDoc>();
+  for (const doc of useEditorStore.getState().docs) {
+    if (!targets.has(doc.path)) continue;
+    if (!isDirty(doc) || await confirmDiscard(doc.path)) closing.add(doc);
   }
-  if (confirmed.length === 0) return;
-  const closing = new Set(confirmed);
+  if (!closing.size) return;
+  // Any edit, save, rename or reopen during a later dialog replaces the
+  // document object. Only discard the exact snapshots the user reviewed.
+  flushPendingEdits();
   set((s) => {
-    const docs = s.docs.filter((doc) => !closing.has(doc.path));
+    const docs = s.docs.filter((doc) => !closing.has(doc));
     let activePath = s.activePath;
-    if (activePath !== null && closing.has(activePath)) {
+    if (activePath !== null && !docs.some((doc) => doc.path === activePath)) {
       const idx = s.docs.findIndex((doc) => doc.path === activePath);
       let neighbor: EditorDoc | null = null;
       for (let i = idx - 1; i >= 0; i -= 1) {
-        if (!closing.has(s.docs[i].path)) {
+        if (!closing.has(s.docs[i])) {
           neighbor = s.docs[i];
           break;
         }
       }
       if (!neighbor) {
         for (let i = idx + 1; i < s.docs.length; i += 1) {
-          if (!closing.has(s.docs[i].path)) {
+          if (!closing.has(s.docs[i])) {
             neighbor = s.docs[i];
             break;
           }
@@ -209,6 +226,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
         return activate ? { activePath: input.path } : {};
       }
       const doc: EditorDoc = {
+        instanceId: ++nextDocumentId,
         path: input.path,
         name: baseName(input.path),
         content: input.content,
@@ -275,7 +293,9 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
   updateContent: (path, content) =>
     set((s) => ({
       docs: s.docs.map((doc) =>
-        doc.path === path && doc.kind === "text" ? { ...doc, content } : doc,
+        doc.path === path && doc.kind === "text" && doc.content !== content
+          ? { ...doc, content }
+          : doc,
       ),
     })),
 
@@ -314,17 +334,21 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
       ),
     })),
 
-  markSaved: (path, savedContent) =>
+  markSaved: (path, savedContent) => {
+    const doc = get().docs.find((d) => d.path === path);
+    if (!doc || !isTextDoc(doc)) return;
+    const text = savedContent ?? doc.content;
     set((s) => ({
-      docs: s.docs.map((doc) =>
-        doc.path === path && doc.kind === "text"
-          ? { ...doc, savedContent: savedContent ?? doc.content }
-          : doc,
-      ),
-    })),
+      docs: s.docs.map((d) => d === doc ? { ...doc, savedContent: text } : d),
+    }));
+    savedListener?.(path, text);
+  },
 
   moveDocPaths: (moves) => {
     if (moves.length === 0) return;
+    // A language-changing rename disposes the source model. Commit edits
+    // before its path disappears, while the store can still find the buffer.
+    flushPendingEdits();
     set((s) => {
       const movedPath = (path: string): string => {
         for (const move of moves) {
@@ -355,7 +379,10 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
         applied.length > 0
           ? { moves: applied, seq: (s.lastDocMoves?.seq ?? 0) + 1 }
           : s.lastDocMoves;
-      return { docs, activePath, lastDocMoves };
+      const pendingReveal = s.pendingReveal
+        ? { ...s.pendingReveal, path: movedPath(s.pendingReveal.path) }
+        : null;
+      return { docs, activePath, lastDocMoves, pendingReveal };
     });
   },
 

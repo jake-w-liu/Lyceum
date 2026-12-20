@@ -14,7 +14,14 @@ import {
   useEditorStore,
 } from "../state/editorStore";
 import { useGitStore } from "../state/gitStore";
-import { writeFile } from "../lib/ipc";
+import { saveDocument } from "../lib/saveDocument";
+import { useLayoutStore } from "../state/layoutStore";
+import { useOutputStore } from "../state/outputStore";
+
+function reportSaveError(path: string, error: unknown): void {
+  useOutputStore.getState().append(`Failed to save ${path}: ${String(error)}`);
+  useLayoutStore.getState().showBottomTab("output");
+}
 
 /** Persist the active document to disk and mark it saved. No-op if none open. */
 export async function saveActiveDoc(): Promise<void> {
@@ -25,15 +32,11 @@ export async function saveActiveDoc(): Promise<void> {
   // fsync, and git-status refresh every time Cmd/Ctrl+S is pressed.
   if (!doc || !isTextDoc(doc) || !isDirty(doc)) return;
   try {
-    await writeFile(doc.path, doc.content);
-    // Pass the exact content written: if the user kept typing during the async
-    // write, the live buffer diverges and the doc must stay dirty (not be cleared).
-    useEditorStore.getState().markSaved(doc.path, doc.content);
+    await saveDocument(doc);
     // A save changes working-tree status; refresh Explorer git decorations.
     void useGitStore.getState().refresh();
   } catch (e) {
-    // Surfaced via the problems/output panel in a later milestone.
-    console.error("Failed to save", doc.path, e);
+    reportSaveError(doc.path, e);
   }
 }
 
@@ -46,17 +49,22 @@ export async function saveAllDocs(): Promise<void> {
   flushPendingEdits();
   const dirty = useEditorStore
     .getState()
-    .docs.filter((doc) => isTextDoc(doc) && isDirty(doc));
+    .docs.filter(isDirty)
+    .map(({ path, instanceId }) => ({ path, instanceId }));
   if (dirty.length === 0) return;
   let wrote = false;
-  for (const doc of dirty) {
-    const content = doc.content;
+  for (const { path, instanceId } of dirty) {
+    // Earlier writes can take long enough for later tabs to change or close.
+    flushPendingEdits();
+    const doc = useEditorStore.getState().docs.find((d) =>
+      d.path === path && d.instanceId === instanceId,
+    );
+    if (!doc || !isDirty(doc)) continue;
     try {
-      await writeFile(doc.path, content);
-      useEditorStore.getState().markSaved(doc.path, content);
+      await saveDocument(doc);
       wrote = true;
     } catch (e) {
-      console.error("Failed to save", doc.path, e);
+      reportSaveError(doc.path, e);
     }
   }
   if (wrote) void useGitStore.getState().refresh();

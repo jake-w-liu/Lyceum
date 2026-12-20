@@ -22,7 +22,8 @@ import { useLayoutStore } from "../state/layoutStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { useSettingsStore, type Settings } from "../state/settingsStore";
 import { resolveTerminalCwd } from "./terminalCwd";
-import { acknowledgeRunOutput, writeFile } from "./ipc";
+import { acknowledgeRunOutput } from "./ipc";
+import { saveDocument } from "./saveDocument";
 import {
   buildRunProfileCommand,
   missingRuntimeMessage,
@@ -111,7 +112,10 @@ export async function runActiveCode(): Promise<void> {
     offExit?.();
   };
 
+  const { rootPath, rootChangeSeq } = useWorkspaceStore.getState();
   try {
+    // Enqueue this snapshot synchronously, before later saves can overtake it.
+    if (invocation.file) await saveDocument(doc);
     offData = await listenScoped<{ stream: string; lines: string[] }>(
       `run:output:${id}`,
       (event) => {
@@ -133,14 +137,10 @@ export async function runActiveCode(): Promise<void> {
       releaseRun();
     });
 
-    const rootPath = useWorkspaceStore.getState().rootPath;
-    const cwd = authorizedRunCwd(rootPath, doc.path);
-    if (invocation.file) {
-      await writeFile(doc.path, doc.content);
-      // Record the exact bytes written so edits typed during the save keep the
-      // doc dirty rather than being silently marked clean.
-      useEditorStore.getState().markSaved(doc.path, doc.content);
+    if (useWorkspaceStore.getState().rootChangeSeq !== rootChangeSeq) {
+      throw new Error("Workspace changed before the run started.");
     }
+    const cwd = authorizedRunCwd(rootPath, doc.path);
     await invoke("run_process", {
       request: {
         id,

@@ -8,6 +8,7 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -44,7 +45,7 @@ import {
 import {
   buildPageIndex,
   findMatches,
-  matchRectsInElement,
+  matchRectsForPage,
   MAX_PDF_MATCHES,
   type PdfMatch,
   type PdfPageIndex,
@@ -487,7 +488,7 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
  * outer box keeps its (page-sized) dimensions either way so scroll height and
  * position are stable as pages render and release.
  */
-function PdfPage({
+const PdfPage = memo(function PdfPage({
   doc,
   pageNumber,
   zoom,
@@ -515,7 +516,6 @@ function PdfPage({
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const annotationLayerRef = useRef<HTMLDivElement | null>(null);
   const highlightLayerRef = useRef<HTMLDivElement | null>(null);
-  const pageRef = useRef<PDFPageProxy | null>(null);
   // Intrinsic page size (scale 1); drives the placeholder box before render.
   const [size, setSize] = useState(initialSize);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -548,17 +548,6 @@ function PdfPage({
 
   useEffect(() => {
     if (!visible) {
-      // Release the rendered bitmap and page resources; keep the box size.
-      const canvas = canvasRef.current;
-      if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
-      }
-      textLayerRef.current?.replaceChildren();
-      annotationLayerRef.current?.replaceChildren();
-      highlightLayerRef.current?.replaceChildren();
-      pageRef.current?.cleanup();
-      pageRef.current = null;
       setTextReady(false);
       // Drop any stale render error so a released (off-screen) page doesn't keep
       // a "Failed to render page N" overlay that flashes when it scrolls back.
@@ -567,6 +556,11 @@ function PdfPage({
     }
 
     let cancelled = false;
+    // React detaches refs before the passive cleanup on removal. Retain the
+    // actual canvas so releasing an off-screen page frees its backing store.
+    const canvas = canvasRef.current;
+    const reading = new AbortController();
+    let renderedPage: PDFPageProxy | undefined;
     let task: RenderTask | null = null;
     let textLayer: TextLayerRender | null = null;
     let annotationLayer: PdfAnnotationLayer | null = null;
@@ -577,7 +571,7 @@ function PdfPage({
       try {
         const pdfPage = await doc.getPage(pageNumber);
         if (cancelled) return;
-        pageRef.current = pdfPage;
+        renderedPage = pdfPage;
         const viewport = pdfPage.getViewport({ scale: zoom });
         const baseViewport = pdfPage.getViewport({ scale: 1 });
         // Only update when the intrinsic size actually changed: an equal-valued
@@ -593,7 +587,6 @@ function PdfPage({
           h: baseViewport.height,
         });
 
-        const canvas = canvasRef.current;
         const textLayerElement = textLayerRef.current;
         const annotationLayerElement = annotationLayerRef.current;
         if (!canvas || !textLayerElement || !annotationLayerElement) return;
@@ -602,7 +595,7 @@ function PdfPage({
         textLayerElement.style.setProperty("--scale-factor", String(zoom));
         annotationLayerElement.style.setProperty("--scale-factor", String(zoom));
 
-        if (!canvas.getContext("2d")) return;
+        if (!canvas.getContext("2d")) throw new Error("Canvas unavailable");
         // Render at the device pixel ratio so pages are crisp on HiDPI/Retina
         // displays: the bitmap is sized in physical pixels (viewport × dpr) while
         // its CSS box stays in layout pixels, and the draw is scaled by transform.
@@ -635,7 +628,7 @@ function PdfPage({
         const textContent = await readPdfTextContent(pdfPage, {
           includeMarkedContent: true,
           disableNormalization: true,
-        });
+        }, reading.signal);
         if (cancelled) return;
         textLayer = new pdfjsLib.TextLayer({
           container: textLayerElement,
@@ -692,10 +685,15 @@ function PdfPage({
     })();
     return () => {
       cancelled = true;
+      reading.abort();
       unregisterTextSelection?.();
       task?.cancel();
       textLayer?.cancel();
       annotationLayer?.destroy();
+      if (canvas && canvas !== canvasRef.current) {
+        canvas.width = canvas.height = 0;
+      }
+      if (canvas !== canvasRef.current) renderedPage?.cleanup();
     };
   }, [visible, doc, pageNumber, zoom, linkService, onSize]);
 
@@ -714,8 +712,10 @@ function PdfPage({
     }
     const pageRect = pageEl.getBoundingClientRect();
     let activeBox: HTMLDivElement | null = null;
+    const rects = matchRectsForPage(textEl, searchQuery, highlights.length);
+    const boxes = document.createDocumentFragment();
     for (const h of highlights) {
-      for (const rect of matchRectsInElement(textEl, searchQuery, h.occurrence)) {
+      for (const rect of rects[h.occurrence] ?? []) {
         const box = document.createElement("div");
         box.className =
           "pdf-search-highlight" +
@@ -724,10 +724,11 @@ function PdfPage({
         box.style.top = `${rect.top - pageRect.top}px`;
         box.style.width = `${rect.width}px`;
         box.style.height = `${rect.height}px`;
-        layer.appendChild(box);
+        boxes.appendChild(box);
         if (h.active && !activeBox) activeBox = box;
       }
     }
+    layer.appendChild(boxes);
     // Nudge the active match into view. `nearest` is a no-op when it's already
     // visible, so navigating within one screenful doesn't jolt the scroll.
     activeBox?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -767,7 +768,7 @@ function PdfPage({
       )}
     </div>
   );
-}
+});
 
 // Editable current-page indicator: shows "N / total", and on Enter/blur jumps to
 // the typed page. Follows the live `page` as the user scrolls (resets the draft).
@@ -881,9 +882,11 @@ export default function PdfViewer({ path }: { path: string }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const indexRef = useRef<{ doc: PDFDocumentProxy; index: PdfPageIndex[] } | null>(
-    null,
-  );
+  const indexRef = useRef<{
+    doc: PDFDocumentProxy;
+    controller: AbortController;
+    index: Promise<PdfPageIndex[]>;
+  } | null>(null);
   const searchQuery = findQuery.trim();
 
   // Placeholder size for a not-yet-rendered page box. Most PDFs are uniform,
@@ -1276,6 +1279,8 @@ export default function PdfViewer({ path }: { path: string }) {
           console.warn("Failed to destroy PDF loading task:", error);
         });
       }
+      indexRef.current?.controller.abort();
+      indexRef.current = null;
       docRef.current = null;
     };
   }, [path]);
@@ -1483,25 +1488,33 @@ export default function PdfViewer({ path }: { path: string }) {
     usePreviewStore.getState().setViewState(path, { page, zoom, fitMode });
   }, [page, zoom, fitMode, path, numPages]);
 
-  // Build (once per document) a lowercased text index of every page. pdf.js
-  // caches page proxies and their text content, so re-opening find is cheap.
-  const ensureIndex = useCallback(async (): Promise<PdfPageIndex[]> => {
+  // Cache the work itself. A new query can arrive before a large document
+  // finishes indexing, and closing Find must also release an unfinished scan.
+  const ensureIndex = useCallback((): Promise<PdfPageIndex[]> => {
     const pdf = docRef.current;
-    if (!pdf) return [];
+    if (!pdf) return Promise.resolve([]);
     if (indexRef.current?.doc === pdf) return indexRef.current.index;
-    const index: PdfPageIndex[] = [];
-    for (let n = 1; n <= pdf.numPages; n += 1) {
-      try {
-        const pdfPage = await pdf.getPage(n);
-        const content = await readPdfTextContent(pdfPage);
-        index.push(buildPageIndex(n, content));
-      } catch {
-        index.push(buildPageIndex(n, { items: [] }));
+    const controller = new AbortController();
+    const { signal } = controller;
+    const index = (async () => {
+      const pages: PdfPageIndex[] = [];
+      for (let n = 1; n <= pdf.numPages; n += 1) {
+        if (signal.aborted) return [];
+        try {
+          const pdfPage = await pdf.getPage(n);
+          if (signal.aborted) return [];
+          const content = await readPdfTextContent(pdfPage, {
+            disableNormalization: true,
+          }, signal);
+          pages.push(buildPageIndex(n, content));
+        } catch {
+          if (signal.aborted) return [];
+          pages.push({ pageNumber: n, lower: "" });
+        }
       }
-    }
-    // The document may have been swapped/destroyed while we awaited.
-    if (docRef.current !== pdf) return [];
-    indexRef.current = { doc: pdf, index };
+      return pages;
+    })();
+    indexRef.current = { doc: pdf, controller, index };
     return index;
   }, []);
 
@@ -1509,11 +1522,9 @@ export default function PdfViewer({ path }: { path: string }) {
   useEffect(() => {
     if (!findOpen) return;
     if (findTimerRef.current) clearTimeout(findTimerRef.current);
-    if (!searchQuery) {
-      setMatches([]);
-      setActiveMatch(-1);
-      return;
-    }
+    setMatches([]);
+    setActiveMatch(-1);
+    if (!searchQuery) return;
     let cancelled = false;
     findTimerRef.current = setTimeout(() => {
       void (async () => {
@@ -1588,6 +1599,7 @@ export default function PdfViewer({ path }: { path: string }) {
     setActiveMatch(-1);
     // Drop the full-document text index; it's rebuilt lazily on the next
     // search. (pdf.js keeps managing its own page-proxy caches.)
+    indexRef.current?.controller.abort();
     indexRef.current = null;
   }, []);
 
@@ -1870,21 +1882,24 @@ export default function PdfViewer({ path }: { path: string }) {
       )}
       <div ref={scrollRef} className="pdf-scroll">
         {doc &&
-          Array.from({ length: numPages }, (_, i) => i + 1).map((n) => (
-            <PdfPage
-              key={n}
-              doc={doc}
-              pageNumber={n}
-              zoom={zoom}
-              visible={visiblePages.has(n)}
-              pageRefs={pageRefs}
-              linkService={linkService}
-              searchQuery={searchQuery}
-              highlights={highlightsByPage.get(n)}
-              initialSize={pageSizes[n] ?? commonPageSize}
-              onSize={recordPageSize}
-            />
-          ))}
+          Array.from({ length: numPages }, (_, i) => {
+            const n = i + 1;
+            return (
+              <PdfPage
+                key={n}
+                doc={doc}
+                pageNumber={n}
+                zoom={zoom}
+                visible={visiblePages.has(n)}
+                pageRefs={pageRefs}
+                linkService={linkService}
+                searchQuery={searchQuery}
+                highlights={highlightsByPage.get(n)}
+                initialSize={pageSizes[n] ?? commonPageSize}
+                onSize={recordPageSize}
+              />
+            );
+          })}
       </div>
     </div>
   );

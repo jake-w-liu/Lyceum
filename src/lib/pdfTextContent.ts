@@ -11,11 +11,17 @@ import type {
 export async function readPdfTextContent(
   page: PDFPageProxy,
   params: getTextContentParameters = {},
+  signal?: AbortSignal,
 ): Promise<TextContent> {
+  if (signal?.aborted) throw signal.reason;
   const stream = page.streamTextContent(
     params,
   ) as ReadableStream<TextContent>;
   const reader = stream.getReader();
+  const cancel = () => {
+    void reader.cancel().catch((error) => console.debug("PDF text stream cancellation failed", error));
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   const content: TextContent = {
     items: [],
     styles: Object.create(null) as TextContent["styles"],
@@ -25,13 +31,15 @@ export async function readPdfTextContent(
   try {
     for (;;) {
       const { value, done } = await reader.read();
+      if (signal?.aborted) throw signal.reason;
       if (done) return content;
       if (!value) continue;
       content.lang ??= value.lang;
       Object.assign(content.styles, value.styles);
-      content.items.push(...value.items);
+      for (const item of value.items) content.items.push(item);
     }
   } finally {
+    signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
 }

@@ -71,3 +71,8 @@ describe("relativePath", () => {
     expect(relativePath("", "/w/a.ts")).toBe("/w/a.ts");
   });
 });
+
+it("does not accept prototype properties as image formats", () => {
+  expect(imageMimeForPath("a.constructor")).toBeNull();
+  expect(isImagePath("a.__proto__")).toBe(false);
+});

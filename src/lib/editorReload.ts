@@ -62,6 +62,7 @@ async function applyDiskRead(path: string): Promise<void> {
 
   try {
     const content = await readFile(path);
+    if (!useEditorStore.getState().docs.includes(doc)) return;
     useEditorStore
       .getState()
       .replaceCleanContentFromDisk(path, content, expectedSavedContent);

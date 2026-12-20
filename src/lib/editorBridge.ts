@@ -19,5 +19,7 @@ export function getActiveEditor(): editor.IStandaloneCodeEditor | null {
 export function runEditorAction(actionId: string): void {
   if (!activeEditor) return;
   activeEditor.focus();
-  void activeEditor.getAction(actionId)?.run();
+  // Some Monaco commands (notably Go to Definition) are registered as
+  // commands without standalone editor actions. trigger handles both.
+  activeEditor.trigger("lyceum", actionId, {});
 }

@@ -57,6 +57,33 @@ async function flushPromises(times = 4): Promise<void> {
 }
 
 describe("settingsPersistence", () => {
+  it("respects a folder choice made before settings finished loading", async () => {
+    const start = useWorkspaceStore.getState().rootChangeSeq;
+    invokeMock.mockResolvedValue("/launch");
+    useWorkspaceStore.getState().openWorkspace("/manual");
+    await initializeWorkspace(start);
+    expect(useWorkspaceStore.getState().rootPath).toBe("/manual");
+  });
+
+  it("serializes workspace writes and waits for the last one on close", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    invokeMock.mockImplementation(async (_cmd: string, args: { name: string }) => "/config/" + args.name);
+    let finish!: () => void;
+    writeFileMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    initSettingsPersistence();
+    useWorkspaceStore.getState().openWorkspace("/one");
+    useWorkspaceStore.getState().openWorkspace("/two");
+    await flushPromises();
+    let done = false;
+    const closed = flushSettingsPersistence().then(() => { done = true; });
+    await flushPromises();
+    expect(done).toBe(false);
+    expect(writeFileMock).toHaveBeenCalledTimes(1);
+    finish();
+    await closed;
+    expect(writeFileMock.mock.calls.map(([, raw]) => JSON.parse(raw).rootPath)).toEqual(["/one", "/two"]);
+  });
+
   it("opens a launch directory instead of the persisted workspace", async () => {
     invokeMock.mockImplementation(async (command: string, args?: { name: string }) => {
       if (command === "get_launch_dir") return "/launch";

@@ -108,3 +108,13 @@ describe("settingsStore", () => {
     expect(useSettingsStore.getState().settings).toEqual(next);
   });
 });
+
+it("keeps line heights stable across round trips and ignores nonfinite numbers", () => {
+  const invalid = mergeSettings({ fontSize: NaN, lineHeight: Infinity, tabSize: NaN, zoomLevel: Infinity });
+  expect(invalid).toEqual(DEFAULT_SETTINGS);
+  for (const [input, expected] of [[0.1, 8], [7.5, 80]]) {
+    const normalized = mergeSettings({ lineHeight: input, fontSize: 16 });
+    expect(normalized.lineHeight).toBe(expected);
+    expect(mergeSettings(normalized)).toEqual(normalized);
+  }
+});

@@ -45,6 +45,9 @@ pub fn list_files(root: &Path, max: usize) -> Result<Vec<String>, String> {
             continue;
         };
         for entry in read {
+            if files.len() >= max {
+                break;
+            }
             let Ok(entry) = entry else { continue };
             let Ok(file_type) = entry.file_type() else {
                 continue;
@@ -63,15 +66,15 @@ pub fn list_files(root: &Path, max: usize) -> Result<Vec<String>, String> {
             // Resolve the REAL kind: file_type() reports a symlink as a symlink
             // (is_dir() == false), so a symlinked directory would otherwise be
             // recorded as a bogus "file" that fails to open. Follow the link.
-            let is_dir = if file_type.is_symlink() {
+            let kind = if file_type.is_symlink() {
                 match std::fs::metadata(&path) {
-                    Ok(meta) => meta.is_dir(),
-                    Err(_) => continue, // broken symlink — skip
+                    Ok(meta) => meta.file_type(),
+                    Err(_) => continue,
                 }
             } else {
-                file_type.is_dir()
+                file_type
             };
-            if is_dir {
+            if kind.is_dir() {
                 // Canonicalize before descending so a tree reachable via a
                 // symlink (or two paths) is walked at most once.
                 match path.canonicalize() {
@@ -86,10 +89,7 @@ pub fn list_files(root: &Path, max: usize) -> Result<Vec<String>, String> {
                     Err(_) => continue,
                 }
                 stack.push(path);
-            } else {
-                if files.len() >= max {
-                    break;
-                }
+            } else if kind.is_file() {
                 let Ok(canon) = path.canonicalize() else {
                     continue;
                 };
@@ -129,6 +129,19 @@ mod tests {
             suffix_path.push(part);
         }
         Path::new(path).ends_with(suffix_path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_open_skips_sockets_and_links_to_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("ipc");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, tmp.path().join("link")).unwrap();
+        fs::write(tmp.path().join("text"), "text").unwrap();
+        let files = list_files(tmp.path(), 10).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("text"));
     }
 
     #[test]

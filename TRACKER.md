@@ -206,11 +206,11 @@ Primary progress tracker for the lightweight, VS Code-inspired research IDE buil
 - [x] Rust backend spawns language servers over stdio and bridges messages via commands/events (`lsp.rs`: framing + lsp_start/lsp_send/lsp_stop)
 - [x] Wire built-in server profiles in `servers.ts`; started on first matching file open
 - [x] Editor integration: go to definition (F12 / Cmd/Ctrl+Click), find references (Shift+F12), hover, completion, diagnostics (`monacoLsp.ts` providers + markers)
-- [x] Server lifecycle (start → initialize/initialized → didOpen/didChange → stop) and per-language config (`lspClient.ts`); status in the status bar
+- [x] Server lifecycle (start → initialize/initialized → didOpen/didChange/didSave/didClose → shutdown/exit) and per-language config (`lspClient.ts`); status in the status bar
 - [x] Built-in profiles for Julia, Python, TypeScript/JavaScript, Rust, C/C++, Go, C#, and R
 - [x] **Tests**
   - [x] Frontend: JSON-RPC client frames/correlates requests/responses/notifications (8 tests); protocol URI/initialize helpers (4); server selectors; LSP status store
-  - [x] Rust: `encode_message` + `LspDecoder` framing across split/multiple chunks (6 cargo tests)
+  - [x] Rust: `write_message` and `LspDecoder` handle split, consecutive, malformed and oversized frames
   - [~] Live definition/references/hover/diagnostics with a real server need `LanguageServer.jl` installed (multi-minute precompile) — verified by smoke; Monaco mapping is wired in `monacoLsp.ts`
 
 ### M10 — Settings persistence + workspace restore

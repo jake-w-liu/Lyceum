@@ -78,7 +78,7 @@ function clamp(value: number, min: number, max: number): number {
 
 function normalizeLineHeight(value: number, fontSize: number): number {
   if (value <= 0) return 0;
-  if (value < 8) return Math.round(fontSize * value);
+  if (value < 8) return clamp(Math.round(fontSize * value), 8, 80);
   return clamp(value, 8, 80);
 }
 
@@ -108,16 +108,16 @@ export function mergeSettings(partial: unknown): Settings {
   if (typeof p.fontFamily === "string") {
     out.fontFamily = p.fontFamily;
   }
-  if (typeof p.fontSize === "number") {
+  if (typeof p.fontSize === "number" && Number.isFinite(p.fontSize)) {
     out.fontSize = p.fontSize;
   }
-  if (typeof p.lineHeight === "number") {
+  if (typeof p.lineHeight === "number" && Number.isFinite(p.lineHeight)) {
     out.lineHeight = p.lineHeight;
   }
   if (typeof p.ligatures === "boolean") {
     out.ligatures = p.ligatures;
   }
-  if (typeof p.tabSize === "number") {
+  if (typeof p.tabSize === "number" && Number.isFinite(p.tabSize)) {
     out.tabSize = p.tabSize;
   }
   if (
@@ -157,7 +157,7 @@ export function mergeSettings(partial: unknown): Settings {
   if (typeof p.lineNumbers === "boolean") {
     out.lineNumbers = p.lineNumbers;
   }
-  if (typeof p.zoomLevel === "number") {
+  if (typeof p.zoomLevel === "number" && Number.isFinite(p.zoomLevel)) {
     out.zoomLevel = p.zoomLevel;
   }
 

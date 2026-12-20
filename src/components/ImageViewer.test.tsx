@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const readFileBytesMock = vi.fn();
@@ -58,6 +58,22 @@ describe("ImageViewer", () => {
     await screen.findByRole("img", { name: "b.webp" });
 
     expect(revokeObjectURLMock).toHaveBeenCalledWith("blob:first");
+  });
+
+  it("skips Blob allocation when a late read completes after unmount", async () => {
+    let finish!: (bytes: Uint8Array) => void;
+    readFileBytesMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const { unmount } = render(<ImageViewer path="/w/gone.png" />);
+    unmount();
+    await act(async () => finish(new Uint8Array([1])));
+    expect(createObjectURLMock).not.toHaveBeenCalled();
+  });
+
+  it("reports a decode error after a successful read", async () => {
+    readFileBytesMock.mockResolvedValue(new Uint8Array([1]));
+    render(<ImageViewer path="/w/broken.png" />);
+    fireEvent.error(await screen.findByRole("img"));
+    expect(screen.getByText(/Cannot decode broken.png/)).toBeInTheDocument();
   });
 
   it("shows load errors", async () => {

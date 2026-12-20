@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { registerBuiltinCommands } from "./builtinCommands";
+import { setActiveEditor } from "../lib/editorBridge";
 import { commandRegistry } from "./commandRegistry";
 import { DEFAULT_KEYMAP } from "../keybindings/keybindingRegistry";
 import { initialTerminalData, useTerminalStore } from "../state/terminalStore";
@@ -354,4 +355,38 @@ describe("builtinCommands", () => {
       ).toBeDefined();
     }
   });
+});
+
+it("routes documented editor keybinding commands to Monaco", async () => {
+  const editor = { focus: vi.fn(), trigger: vi.fn() };
+  setActiveEditor(editor as unknown as Parameters<typeof setActiveEditor>[0]);
+  try {
+    for (const id of [
+      "find", "goToDefinition", "findReferences", "toggleLineComment",
+      "moveLineUp", "moveLineDown", "duplicateLineUp", "duplicateLineDown",
+    ]) {
+      await commandRegistry.execute("editor." + id);
+    }
+    expect(editor.trigger.mock.calls.map(([, id]) => id)).toEqual([
+      "actions.find", "editor.action.revealDefinition", "editor.action.goToReferences",
+      "editor.action.commentLine", "editor.action.moveLinesUpAction",
+      "editor.action.moveLinesDownAction", "editor.action.copyLinesUpAction",
+      "editor.action.copyLinesDownAction",
+    ]);
+  } finally {
+    setActiveEditor(null);
+  }
+});
+
+it.each([
+  ["/", "/src", "/src/file.rs"],
+  ["C:\\repo", "C:\\repo\\src", "C:\\repo\\src\\file.rs"],
+])("reveals the active file, expanding its ancestors under %s", async (root, dir, path) => {
+  useWorkspaceStore.getState().openWorkspace(root);
+  useEditorStore.getState().openDoc({ path, content: "", language: "rust" });
+  await commandRegistry.execute("explorer.revealActiveFile");
+  const tree = useTreeStore.getState();
+  expect(tree.expanded[dir]).toBe(true);
+  expect(tree.selectedPaths).toEqual([path]);
+  expect(tree.revealPath).toBe(path);
 });

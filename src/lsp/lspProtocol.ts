@@ -1,16 +1,41 @@
 // Pure LSP protocol helpers (M9): URI<->path conversion and initialize params.
 // Kept separate from the (Tauri-bound) client so they can be unit-tested.
 
+/** Canonical Windows paths can carry a device prefix that isn't a URI host. */
+export function documentPath(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+}
+
 export function pathToUri(path: string): string {
-  let p = path.replace(/\\/g, "/");
+  let p = documentPath(path).replace(/\\/g, "/");
+  const unc = p.startsWith("//");
   if (!p.startsWith("/")) p = "/" + p;
-  return "file://" + p.split("/").map(encodeURIComponent).join("/");
+  return (unc ? "file:" : "file://") + p.split("/").map(encodeURIComponent).join("/");
+}
+
+/** Keep the workspace's native spelling for editor keys and watcher events. */
+export function workspaceDocumentPath(path: string, root: string | null): string | null {
+  if (!root) return null;
+  const base = documentPath(root).replace(/[\\/]+$/, "");
+  const target = documentPath(path);
+  const windows = root.includes("\\") || /^[a-z]:/i.test(base);
+  const sep = windows ? "\\" : "/";
+  const prefix = base + sep;
+  const matches = windows
+    ? target.toLowerCase().startsWith(prefix.toLowerCase())
+    : target.startsWith(prefix);
+  if (!matches) return null;
+  const relative = target.slice(prefix.length);
+  if (!relative || relative.split(sep).some((part) => part === ".." || part === ".")) return null;
+  return root.replace(/[\\/]+$/, "") + sep + relative;
 }
 
 export function uriToPath(uri: string): string {
-  const withoutScheme = uri.replace(/^file:\/\//, "");
+  // Preserve a UNC authority as a network path, distinct from a relative
+  // filename or a local drive URI.
+  const withoutScheme = uri.replace(/^file:\/\/\//, "/").replace(/^file:/, "");
   try {
-    return decodeURIComponent(withoutScheme);
+    return decodeURIComponent(withoutScheme).replace(/^\/[A-Z]:/, (drive) => drive.toLowerCase());
   } catch {
     // Malformed percent-encoding from a server URI: fall back to the raw form
     // rather than throwing out of the diagnostics dispatch.

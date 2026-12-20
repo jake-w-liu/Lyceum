@@ -227,14 +227,14 @@ These are not required to build Lyceum itself:
 
 ## Performance
 
-Startup stays fast because the heavy editors are code-split into lazy chunks and
-loaded only when first used — the verified **initial JS bundle is ~94 KiB
-gzipped**, while
-Monaco, PDF.js, image preview, xterm.js, and markdown-it live in separate chunks
-fetched on demand. There is no Electron (the app uses the OS-native WebView via Tauri), no
-extension marketplace, and no background indexing in v1. `src/perf.test.ts`
-guards lazy loading, and `npm run check:bundle` enforces the initial
-JavaScript/CSS gzip budgets against `dist/index.html`.
+The initial JavaScript bundle is about 96 KiB gzipped. Lyceum loads Monaco,
+PDF.js, image preview, xterm.js, and markdown-it on demand. `src/perf.test.ts`
+guards lazy loading, and `npm run check:bundle` checks the initial JavaScript
+and CSS gzip budgets against `dist/index.html`.
+
+Workspace search reuses a file buffer and tracks source offsets only for the
+current search term. PDF Find shares one index across queries and releases it
+when the find bar closes.
 
 ## Run tests
 

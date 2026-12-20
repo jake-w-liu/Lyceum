@@ -240,3 +240,24 @@ describe("createRpcClient", () => {
     }
   });
 });
+
+it("clears failed request timers and ignores invalid or late messages", async () => {
+  vi.useFakeTimers();
+  try {
+    const send = vi.fn(() => { throw new Error("closed pipe"); });
+    const client = createRpcClient({ send });
+    const listener = vi.fn();
+    client.onNotification("notice", listener);
+    client.handleMessage("null");
+    await expect(client.request("test")).rejects.toThrow("closed pipe");
+    expect(vi.getTimerCount()).toBe(0);
+    client.dispose("closed");
+    client.handleMessage('{"method":"notice"}');
+    client.notify("late");
+    await expect(client.request("late")).rejects.toThrow("closed");
+    expect(listener).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

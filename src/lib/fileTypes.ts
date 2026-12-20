@@ -48,7 +48,10 @@ export function isJuliaSourcePath(path: string): boolean {
 }
 
 export function imageMimeForPath(path: string): string | null {
-  return IMAGE_MIME_BY_EXTENSION[extensionForPath(path)] ?? null;
+  const ext = extensionForPath(path);
+  return Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXTENSION, ext)
+    ? IMAGE_MIME_BY_EXTENSION[ext]
+    : null;
 }
 
 export function isImagePath(path: string): boolean {

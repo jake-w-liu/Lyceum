@@ -99,6 +99,12 @@ interface LspWorkspaceEdit {
   documentChanges?: Array<{ textDocument: { uri: string }; edits: LspTextEdit[] }>;
 }
 
+// A completion or definition can fire before the typing debounce expires.
+let flushChange: ((uri: string) => void) | null = null;
+export function setLspChangeFlusher(flush: typeof flushChange): void {
+  flushChange = flush;
+}
+
 let attached = false;
 
 export function attachMonacoLsp(monaco: typeof Monaco): void {
@@ -354,7 +360,9 @@ export function attachMonacoLsp(monaco: typeof Monaco): void {
 function rpcWithCap(lang: string, cap: string, model: AliasableModel) {
   const session = getSession(lang);
   if (!session || !session.capabilities[cap]) return null;
-  if (!session.openDocs.has(lspUriForModel(model))) return null;
+  const uri = lspUriForModel(model);
+  if (!session.openDocs.has(uri)) return null;
+  flushChange?.(uri);
   return session.rpc;
 }
 
@@ -517,7 +525,8 @@ function toMonacoWorkspaceEdit(
   const push = (uri: string, list: LspTextEdit[]) => {
     for (const edit of list) {
       edits.push({
-        resource: monaco.Uri.parse(uri),
+        // Monaco applies edits by immutable model URI, even after a rename.
+        resource: modelByLspPath.get(uriToPath(uri))?.uri ?? monaco.Uri.parse(uri),
         textEdit: { range: lspRangeToMonaco(edit.range), text: edit.newText },
         versionId: undefined,
       });

@@ -119,8 +119,10 @@ export function TerminalView({
     // the first characters a user types into a brand-new terminal aren't dropped
     // (and don't reject with "no such terminal").
     let ready = false;
+    let exited = false;
     const pending: string[] = [];
     const sendInput = (data: string) => {
+      if (disposed || exited) return;
       if (ready) void writePty(ptyId, data);
       else pending.push(data);
     };
@@ -207,6 +209,7 @@ export function TerminalView({
     });
 
     const unlistens: UnlistenLike[] = [];
+    const detach = () => unlistens.splice(0).forEach((off) => off());
     const settings = useSettingsStore.getState().settings;
     const resolvedCwd =
       resolveTerminalCwd(
@@ -232,11 +235,16 @@ export function TerminalView({
           }),
         );
         offExit = await onPtyExit(ptyId, () => {
+          if (disposed || exited) return;
+          exited = true;
+          detach();
+          pending.length = 0;
+          useTerminalStore.getState().clearBackendPtyId(id, ptyId);
           // Drain buffered output first so the exit notice prints after it.
           outputBatcher.flushNow();
           term.write("\r\n\x1b[90m[process exited]\x1b[0m\r\n");
         });
-        if (disposed) {
+        if (disposed || exited) {
           offData();
           offExit();
           return;
@@ -258,6 +266,7 @@ export function TerminalView({
           void closePty(ptyId);
           return;
         }
+        if (exited) return; // a short-lived shell can exit before createPty resolves
         useTerminalStore.getState().setBackendPtyId(id, ptyId);
         // Re-sync the PTY to the CURRENT grid. A resize during the createPty
         // round-trip was sent to a not-yet-existent PTY (and silently dropped),
@@ -276,11 +285,13 @@ export function TerminalView({
         // Unlisten anything that registered but never reached `unlistens`.
         offData?.();
         offExit?.();
+        detach();
         useTerminalStore.getState().clearBackendPtyId(id, ptyId);
         // There is no PTY to flush into, so stop buffering: `pending` would
         // otherwise grow with every keystroke for the life of the dead tab.
-        ready = true;
+        exited = true;
         pending.length = 0;
+        if (disposed) return;
         term.write(`\r\nfailed to start terminal: ${String(e)}\r\n`);
       }
     })();
@@ -301,7 +312,7 @@ export function TerminalView({
         if (term.cols !== lastCols || term.rows !== lastRows) {
           lastCols = term.cols;
           lastRows = term.rows;
-          void resizePty(ptyId, term.cols, term.rows);
+          if (ready && !exited) void resizePty(ptyId, term.cols, term.rows);
         }
       } catch {
         // ignore transient layout errors
@@ -317,7 +328,7 @@ export function TerminalView({
       textarea?.removeEventListener("compositionend", onCompositionEnd);
       textarea?.removeEventListener("paste", onPaste);
       dataDisp.dispose();
-      unlistens.forEach((off) => off());
+      detach();
       // Cancel any pending batched flush before disposing the terminal so a
       // queued animation frame can't write into a disposed xterm instance.
       outputBatcher.dispose();

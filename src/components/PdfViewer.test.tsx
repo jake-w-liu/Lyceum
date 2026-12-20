@@ -501,6 +501,37 @@ describe("PdfViewer", () => {
     expect(scroll.scrollTop).toBe(77);
   });
 
+  it("shares a pending page scan and cancels it on close, releasing the canvas on unmount", async () => {
+    const cancel = vi.fn();
+    const scans = vi.fn();
+    pdfMocks.streamTextContent.mockImplementation(({ includeMarkedContent }) =>
+      new ReadableStream({
+        start(controller) {
+          if (includeMarkedContent) controller.close();
+          else scans();
+        },
+        cancel,
+      }),
+    );
+    mockPdfDocument(1);
+    const { container, unmount } = render(<PdfViewer path="/w/long.pdf" />);
+    await screen.findByLabelText("Page number");
+    fireEvent.click(screen.getByRole("button", { name: "Find in document" }));
+    const input = screen.getByRole("textbox", { name: "Find in document" });
+    fireEvent.change(input, { target: { value: "a" } });
+    await waitFor(() => expect(scans).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: "ab" } });
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect(scans).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Close find" }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    const canvas = container.querySelector("canvas")!;
+    expect(canvas.width).toBeGreaterThan(0);
+    unmount();
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
+  });
+
   it("finds text and navigates matches via the find bar", async () => {
     pdfMocks.textContent.mockResolvedValue({
       items: [{ str: "the quick brown fox the" }],

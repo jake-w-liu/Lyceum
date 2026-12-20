@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildPageIndex,
   findMatches,
-  matchRectsInElement,
+  matchRectsForPage,
   MAX_PDF_MATCHES,
 } from "./pdfSearch";
 
@@ -62,10 +62,11 @@ describe("findMatches", () => {
     const i = [buildPageIndex(1, { items: [{ str: "a".repeat(5000) }] })];
     expect(findMatches(i, "a").length).toBe(MAX_PDF_MATCHES);
     expect(findMatches(i, "a", 10).length).toBe(10);
+    expect(findMatches(i, "a", 0)).toEqual([]);
   });
 });
 
-describe("matchRectsInElement", () => {
+describe("matchRectsForPage", () => {
   function container(html: string): HTMLDivElement {
     const el = document.createElement("div");
     el.innerHTML = html;
@@ -74,8 +75,25 @@ describe("matchRectsInElement", () => {
 
   it("returns [] for an empty or absent query", () => {
     const el = container("<span>hello</span><span>world</span>");
-    expect(matchRectsInElement(el, "", 0)).toEqual([]);
-    expect(matchRectsInElement(el, "zzz", 0)).toEqual([]);
+    expect(matchRectsForPage(el, "", 1)).toEqual([]);
+    expect(matchRectsForPage(el, "zzz", 1)).toEqual([]);
+  });
+
+  it("walks a page once and maps expansions and exact span boundaries", () => {
+    const el = container("<span>ﬃ</span><span>FFI</span><span>ﬃ</span>");
+    const walk = vi.spyOn(document, "createTreeWalker");
+    const setStart = vi.fn();
+    const setEnd = vi.fn();
+    vi.spyOn(document, "createRange").mockReturnValue({
+      setStart, setEnd, getClientRects: () => [],
+    } as unknown as Range);
+    expect(matchRectsForPage(el, "fi", 3)).toHaveLength(3);
+    expect(walk).toHaveBeenCalledOnce();
+    expect(setStart.mock.calls.map(([, n]) => n)).toEqual([0, 1, 0]);
+    expect(setEnd.mock.calls.map(([, n]) => n)).toEqual([1, 3, 1]);
+    expect(setStart.mock.calls[2][0]).toBe(el.lastChild!.firstChild);
+    expect(matchRectsForPage(el, "ffi", 3)).toHaveLength(3);
+    expect(setStart.mock.calls[4]).toEqual([el.childNodes[1].firstChild, 0]);
   });
 
   it("ranges over the right node/offset for the requested occurrence across spans", () => {
@@ -91,12 +109,12 @@ describe("matchRectsInElement", () => {
 
     // Flat text "foo bar baz bar": occurrence 1 is the second "bar" (offset 12),
     // which lands in the 2nd text node at chars 4..7.
-    const rects = matchRectsInElement(el, "BAR", 1);
+    const rects = matchRectsForPage(el, "BAR", 2)[1];
 
     expect(rects).toEqual([rect]);
-    expect((setStart.mock.calls[0][0] as Text).data).toBe("baz bar");
-    expect(setStart.mock.calls[0][1]).toBe(4);
-    expect(setEnd.mock.calls[0][1]).toBe(7);
+    expect((setStart.mock.calls[1][0] as Text).data).toBe("baz bar");
+    expect(setStart.mock.calls[1][1]).toBe(4);
+    expect(setEnd.mock.calls[1][1]).toBe(7);
   });
 
   it("maps to original-node offsets when a char's lowercase changes UTF-16 length", () => {
@@ -115,7 +133,7 @@ describe("matchRectsInElement", () => {
       getClientRects: () => [rect] as unknown as DOMRectList,
     } as unknown as Range);
 
-    const rects = matchRectsInElement(el, "bar", 0);
+    const rects = matchRectsForPage(el, "bar", 1)[0];
 
     expect(rects).toEqual([rect]);
     expect((setStart.mock.calls[0][0] as Text).data).toBe("İz bar");
@@ -139,7 +157,7 @@ describe("matchRectsInElement", () => {
       getClientRects: () => [rect] as unknown as DOMRectList,
     } as unknown as Range);
 
-    const rects = matchRectsInElement(el, "οσμ", 0);
+    const rects = matchRectsForPage(el, "οσμ", 1)[0];
 
     expect(rects).toEqual([rect]);
     expect((setStart.mock.calls[0][0] as Text).data).toBe("ΟΔΟΣ");

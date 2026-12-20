@@ -10,6 +10,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: askMock }));
 
 import {
   confirmDiscard,
+  setPendingEditsFlusher,
   getActiveDoc,
   initialEditorData,
   isDirty,
@@ -22,6 +23,31 @@ beforeEach(() => {
 });
 
 describe("editorStore", () => {
+  it("keeps a previously clean tab edited during another discard prompt", async () => {
+    const state = useEditorStore.getState();
+    for (const path of ["a", "b"]) state.openDoc({ path, content: "", language: "plaintext" });
+    state.updateContent("b", "pending");
+    askMock.mockImplementationOnce(async () => {
+      state.updateContent("a", "new text");
+      return true;
+    });
+    await state.closeAllDocs();
+    expect(useEditorStore.getState().docs.map((d) => d.content)).toEqual(["new text"]);
+    expect(useEditorStore.getState().activePath).toEqual("a");
+  });
+
+  it("flushes the old model before a language-changing move", () => {
+    const state = useEditorStore.getState();
+    state.openDoc({ path: "a.py", content: "", language: "python" });
+    setPendingEditsFlusher(() => state.updateContent("a.py", "changed"));
+    try {
+      state.moveDocPaths([{ from: "a.py", to: "a.ts" }]);
+      expect(useEditorStore.getState().docs[0]).toMatchObject({ path: "a.ts", content: "changed" });
+    } finally {
+      setPendingEditsFlusher(null);
+    }
+  });
+
   it("openDoc adds a doc and makes it active with a basename", () => {
     useEditorStore.getState().openDoc({
       path: "/proj/src/main.ts",

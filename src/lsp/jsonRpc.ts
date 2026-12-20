@@ -37,6 +37,7 @@ const INITIALIZE_TIMEOUT_MS = 300_000;
 
 export function createRpcClient(transport: JsonRpcTransport): RpcClient {
   let nextId = 1;
+  let disposed: Error | undefined;
   const pending = new Map<number, Pending>();
   const handlers = new Map<string, Array<(params: unknown) => void>>();
 
@@ -46,6 +47,7 @@ export function createRpcClient(transport: JsonRpcTransport): RpcClient {
   }
 
   function request<T = unknown>(method: string, params?: unknown): Promise<T> {
+    if (disposed) return Promise.reject(disposed);
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
       const entry: Pending = {
@@ -60,12 +62,17 @@ export function createRpcClient(transport: JsonRpcTransport): RpcClient {
         }
       }, timeoutMs);
       pending.set(id, entry);
-      transport.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      try {
+        transport.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch (error) {
+        settle(id, entry);
+        reject(error);
+      }
     });
   }
 
   function notify(method: string, params?: unknown): void {
-    transport.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
+    if (!disposed) transport.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
   }
 
   function onNotification(
@@ -78,6 +85,7 @@ export function createRpcClient(transport: JsonRpcTransport): RpcClient {
   }
 
   function handleMessage(raw: string): void {
+    if (disposed) return;
     let message: IncomingMessage;
     try {
       message = JSON.parse(raw);
@@ -85,6 +93,7 @@ export function createRpcClient(transport: JsonRpcTransport): RpcClient {
       return;
     }
 
+    if (!message || typeof message !== "object") return;
     const hasId = message.id !== undefined && message.id !== null;
 
     // Server -> client *request* (has both id and method): it expects a
@@ -142,10 +151,12 @@ export function createRpcClient(transport: JsonRpcTransport): RpcClient {
   }
 
   function dispose(reason?: string): void {
-    const error = new Error(reason ?? "disposed");
+    if (disposed) return;
+    disposed = new Error(reason ?? "disposed");
+    handlers.clear();
     for (const [, entry] of pending) {
       if (entry.timer) clearTimeout(entry.timer);
-      entry.reject(error);
+      entry.reject(disposed);
     }
     pending.clear();
   }

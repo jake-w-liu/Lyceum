@@ -4,6 +4,7 @@ import {
   leafName,
   pathToUri,
   uriToPath,
+  workspaceDocumentPath,
 } from "./lspProtocol";
 
 describe("lsp protocol helpers", () => {
@@ -51,4 +52,16 @@ describe("lsp protocol helpers", () => {
     expect(() => uriToPath("file:///bad/%ZZ/x")).not.toThrow();
     expect(uriToPath("file:///bad/%ZZ/x")).toBe("/bad/%ZZ/x");
   });
+});
+
+it("maps drive and UNC model paths to native workspace keys", () => {
+  const root = String.raw`\\?\C:\repo`;
+  expect(pathToUri(root)).toBe("file:///C%3A/repo");
+  expect(workspaceDocumentPath(String.raw`c:\repo\a b.ts`, root)).toBe(root + "\\a b.ts");
+  expect(pathToUri(String.raw`\\?\UNC\server\share\c d`)).toBe("file://server/share/c%20d");
+  expect(uriToPath("file://server/share/c%20d")).toBe("//server/share/c d");
+  expect(workspaceDocumentPath("/w/file", "/")).toBe("/w/file");
+  expect(workspaceDocumentPath("/w2/file", "/w")).toBeNull();
+  expect(workspaceDocumentPath("/w/../file", "/w")).toBeNull();
+  expect(workspaceDocumentPath("/w/file", null)).toBeNull();
 });

@@ -76,6 +76,19 @@ describe("runLatexBuild", () => {
     useWorkspaceStore.setState(initialWorkspaceData, false);
   });
 
+  it("does not open an old build after switching away and back", async () => {
+    const workspace = useWorkspaceStore.getState();
+    workspace.openWorkspace("/w");
+    useEditorStore.getState().openDoc({ path: "/w/main.tex", content: "test", language: "latex" });
+    await runLatexBuild();
+    workspace.openWorkspace("/other");
+    workspace.openWorkspace("/w");
+    const exit = Array.from(handlers.keys()).find((key) => key.startsWith("build:exit:"));
+    handlers.get(exit!)!({ payload: 0 });
+    expect(useWorkspaceStore.getState().pendingOpenPath).toBeNull();
+    expect(useOutputStore.getState().running).toBe(false);
+  });
+
   it("compiles the active tex file and opens the output PDF when requested", async () => {
     useWorkspaceStore.getState().openWorkspace("/w");
     useEditorStore.getState().openDoc({

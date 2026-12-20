@@ -316,6 +316,10 @@ cover Julia, Python, TypeScript/JavaScript, Rust, C/C++, Go, C#, and R.
 - Drives the **lifecycle**: `initialize` -> `initialized` -> document sync
   (`didOpen`/`didChange`/`didSave`/`didClose`) -> feature requests
   (definition, references, hover, completion) -> `shutdown`/`exit`.
+- Pending edits flush before a language feature request or a save notification.
+  A successful write triggers `didSave` when the server requests it, including
+  the saved text only when `includeText` is set. Definition and reference links
+  inside the workspace open the target file at the reported position.
 - Bridges to Monaco: registers providers (definition, references, hover,
   completion) per language and applies `textDocument/publishDiagnostics` as Monaco
   markers (see §13.3). `lspStatusStore.ts` tracks server status for the status bar.

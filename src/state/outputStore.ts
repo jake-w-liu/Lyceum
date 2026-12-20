@@ -134,6 +134,8 @@ export function appendOutputBuffered(line: string): void {
     outputBufferChars > MAX_OUTPUT_CHARS
   ) {
     outputBufferChars -= outputBuffer[outputBufferStart].length;
+    // Release large evictions now, even if the array has a small dead prefix.
+    outputBuffer[outputBufferStart] = "";
     outputBufferStart += 1;
   }
   // A hidden WebView can defer animation frames indefinitely. Keep the backing
@@ -166,7 +168,7 @@ export function bufferedOutputLineCount(): number {
  *  like "[exited]" so ordering is preserved). */
 export function flushOutputBuffer(): void {
   if (outputBuffer.length === outputBufferStart) return;
-  const batch = outputBuffer.slice(outputBufferStart);
+  const batch = outputBufferStart ? outputBuffer.slice(outputBufferStart) : outputBuffer;
   outputBuffer = [];
   outputBufferStart = 0;
   outputBufferChars = 0;

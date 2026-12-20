@@ -20,7 +20,8 @@ import {
   useEditorStore,
 } from "../state/editorStore";
 import { useTreeStore } from "../state/treeStore";
-import { acknowledgeRunOutput, writeFile } from "./ipc";
+import { acknowledgeRunOutput } from "./ipc";
+import { saveDocument } from "./saveDocument";
 import { isTexSourcePath } from "./fileTypes";
 import {
   deriveOutputPdf,
@@ -73,6 +74,8 @@ export async function runLatexBuild(
     out.append("No latexBuildCommand configured (see settings).");
     return;
   }
+  const { rootChangeSeq } = useWorkspaceStore.getState();
+  const inWorkspace = () => useWorkspaceStore.getState().rootChangeSeq === rootChangeSeq;
   const id = `build-${(buildSeq += 1)}`;
   let pdfPathForSuccess = pdfPathForTexPath(targetPath);
   let commandForMessages = configuredCommand;
@@ -92,10 +95,7 @@ export async function runLatexBuild(
 
   if (targetDoc) {
     try {
-      await writeFile(targetDoc.path, targetDoc.content);
-      // Record the exact bytes written so edits typed during the save keep the
-      // doc dirty rather than being silently marked clean (and lost).
-      useEditorStore.getState().markSaved(targetDoc.path, targetDoc.content);
+      await saveDocument(targetDoc);
     } catch (e) {
       out.append(`failed to save ${targetDoc.name}: ${String(e)}`);
       releaseRun();
@@ -120,8 +120,9 @@ export async function runLatexBuild(
     offData?.();
     offExit?.();
     if (exitCode === 0) {
-      useTreeStore.getState().refresh();
       store.append(`[latex] wrote ${pdfPathForSuccess}`);
+      if (!inWorkspace()) return;
+      useTreeStore.getState().refresh();
       useEditorStore.getState().closeDoc(pdfPathForSuccess);
       useWorkspaceStore.getState().requestOpenFile(pdfPathForSuccess);
       useLayoutStore.getState().setPdfPanelVisible(false);
@@ -146,6 +147,7 @@ export async function runLatexBuild(
       if (planResolved) handleExit(event.payload);
     });
 
+    if (!inWorkspace()) throw new Error("Workspace changed before the build started.");
     const plan = await invoke<LatexBuildPlan>("run_latex_build", {
       id,
       texPath: targetPath,
@@ -155,7 +157,7 @@ export async function runLatexBuild(
     if (plan.pdfPath.trim()) {
       pdfPathForSuccess = plan.pdfPath;
     }
-    if (plan.removedStalePdf) {
+    if (plan.removedStalePdf && inWorkspace()) {
       useTreeStore.getState().refresh();
     }
     planResolved = true;

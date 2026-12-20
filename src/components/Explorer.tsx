@@ -1061,6 +1061,17 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
     [selectedPaths, allEntryByPath],
   );
 
+  const revealPath = useTreeStore((s) => s.revealPath);
+  useEffect(() => {
+    if (!revealPath) return;
+    if (!selectedPaths.includes(revealPath)) {
+      useTreeStore.setState({ revealPath: null });
+      return;
+    }
+    if (!entryByPath.has(revealPath)) return;
+    if (focusRow(revealPath)) useTreeStore.setState({ revealPath: null });
+  }, [entryByPath, revealPath, selectedPaths]);
+
   // Focus (and reveal) a row by path. Returns false when the row isn't in the
   // DOM yet (e.g. right after a refresh).
   function focusRow(path: string): boolean {

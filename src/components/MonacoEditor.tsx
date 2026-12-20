@@ -12,14 +12,15 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import * as monaco from "monaco-editor";
-import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
-import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
-import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
-import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
-import TsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
+import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
+import JsonWorker from "monaco-editor/language/json/json.worker.js?worker";
+import CssWorker from "monaco-editor/language/css/css.worker.js?worker";
+import HtmlWorker from "monaco-editor/language/html/html.worker.js?worker";
+import TsWorker from "monaco-editor/language/typescript/ts.worker.js?worker";
 import {
   isTextDoc,
   setPendingEditsFlusher,
+  setDocumentSavedListener,
   useEditorStore,
 } from "../state/editorStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
@@ -32,17 +33,20 @@ import {
   clearLspUriOverride,
   lspUriForModel,
   setLspUriOverride,
+  setLspChangeFlusher,
 } from "../lsp/monacoLsp";
 import {
   didChange,
   didClose,
   didOpen,
+  didSave,
   ensureServer,
   getSession,
   stopServer,
   supportsIncrementalSync,
 } from "../lsp/lspClient";
 import type { LspContentChange, LspSession } from "../lsp/lspClient";
+import { documentPath, workspaceDocumentPath } from "../lsp/lspProtocol";
 import { serverForLanguage } from "../lsp/servers";
 import { setActiveEditor } from "../lib/editorBridge";
 import { commandRegistry } from "../commands/commandRegistry";
@@ -62,7 +66,13 @@ const STORE_WRITE_DEBOUNCE_MS = 150;
 // are debounced. Every reader of doc.content (saves, dirty checks, run/build)
 // calls flushPendingEdits() first — registered below via setPendingEditsFlusher
 // so callers never import this (lazy-loaded) chunk. Module-level state: there
-// is at most one Monaco host, and only the active model receives edits.
+// is at most one host. Inactive model edits write through immediately.
+// Keep only the identity and revision, not a second copy of each tab's text.
+const modelDocuments = new WeakMap<
+  monaco.editor.ITextModel,
+  { instanceId: number; reloadVersion: number }
+>();
+
 let pendingStoreWrite: {
   path: string;
   model: monaco.editor.ITextModel;
@@ -77,9 +87,14 @@ function modelSnapshot(model: monaco.editor.ITextModel): string {
   const version = model.getVersionId();
   const cached = modelSnapshots.get(model);
   if (cached?.version === version) return cached.text;
-  const text = model.getValue();
+  // Monaco strips a leading BOM from the editable text. Preserve it on disk.
+  const text = model.getValue(undefined, true);
   modelSnapshots.set(model, { version, text });
   return text;
+}
+
+function lspText(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
 function flushPendingStoreWrite(): void {
@@ -90,9 +105,11 @@ function flushPendingStoreWrite(): void {
   const pending = pendingStoreWrite;
   pendingStoreWrite = null;
   if (!pending || pending.model.isDisposed()) return;
-  useEditorStore
-    .getState()
-    .updateContent(pending.path, modelSnapshot(pending.model));
+  const state = useEditorStore.getState();
+  const id = modelDocuments.get(pending.model)?.instanceId;
+  if (state.docs.some((doc) => doc.path === pending.path && doc.instanceId === id)) {
+    state.updateContent(pending.path, modelSnapshot(pending.model));
+  }
 }
 
 setPendingEditsFlusher(flushPendingStoreWrite);
@@ -147,21 +164,12 @@ export default function MonacoEditor() {
   const currentPathRef = useRef<string | null>(null);
 
   const activePath = useEditorStore((s) => s.activePath);
-  // A stable key for the *set* of open paths: changes only when a doc is opened
-  // or closed, NOT on every keystroke (unlike subscribing to the docs array),
-  // so the bind/dispose effects don't re-run while typing.
-  const openPaths = useEditorStore((s) =>
-    s.docs
-      .filter(isTextDoc)
-      .map((d) => d.path)
-      .join("\n"),
-  );
-  const reloadVersions = useEditorStore((s) =>
-    s.docs
-      .filter(isTextDoc)
-      .map((d) => `${d.path}:${d.reloadVersion}`)
-      .join("\n"),
-  );
+  // Subscribe to documents once. Cursor/selection changes leave the array
+  // untouched. Include instance identity for a batched close and reopen at
+  // the same path. Content edits must not rebind an existing model.
+  const docs = useEditorStore((s) => s.docs);
+  const openPaths = JSON.stringify(docs.filter(isTextDoc).map((d) => [d.instanceId, d.path]));
+  const reloadVersions = docs.map((d) => d.reloadVersion).join(",");
   const pendingReveal = useEditorStore((s) => s.pendingReveal);
   const lastDocMoves = useEditorStore((s) => s.lastDocMoves);
   // Per-document (keyed by LSP URI) debounce + pending model, so a change in
@@ -195,16 +203,14 @@ export default function MonacoEditor() {
     const pending = pendingLspChanges.current.get(uri);
     if (pending) {
       pendingLspChanges.current.delete(uri);
-      // Re-resolve the session by language: the one captured when the edit was
-      // queued may have been stopped/restarted during the debounce window, in
-      // which case `pending.session` is now disposed. Sending to the current
-      // session (or dropping it if none) avoids a notify on a dead session;
-      // didChange is gated on openDocs, so a fresh session safely ignores it.
-      const session = getSession(pending.session.languageId);
-      if (session && !pending.model.isDisposed()) {
+      // A restarted session opens a fresh snapshot of the model, so edits
+      // captured by a previous generation must never be replayed against it.
+      const { session, model } = pending;
+      if (getSession(session.languageId) === session &&
+          session.openDocs.has(uri) && !model.isDisposed()) {
         const change = supportsIncrementalSync(session)
           ? pending.changes
-          : modelSnapshot(pending.model);
+          : lspText(modelSnapshot(model));
         void didChange(
           session,
           uri,
@@ -222,7 +228,7 @@ export default function MonacoEditor() {
   // history — the same tradeoff already accepted for language-changing renames).
   // Detaches it first if it is the bound model; the caller binds the real active
   // model immediately afterward.
-  const rehomeStaleModel = useCallback((stale: monaco.editor.ITextModel) => {
+  const rehomeStaleModel = useCallback(function rehome(stale: monaco.editor.ITextModel) {
     const editor = editorRef.current;
     let key: string | null = null;
     for (const [k, m] of modelsRef.current) {
@@ -235,20 +241,21 @@ export default function MonacoEditor() {
     if (session) void didClose(session, lspUriForModel(stale));
     if (editor?.getModel() === stale) editor.setModel(null);
     clearLspUriOverride(stale);
-    const content = stale.getValue();
+    const content = modelSnapshot(stale);
+    const loaded = modelDocuments.get(stale);
     const language = stale.getLanguageId();
     stale.dispose();
     if (key === null) return; // untracked orphan — released above, nothing to re-home
-    const fresh = monaco.editor.createModel(
-      content,
-      language,
-      monaco.Uri.file(key),
-    );
+    const uri = monaco.Uri.file(documentPath(key));
+    const collision = monaco.editor.getModel(uri);
+    if (collision && !collision.isDisposed()) rehome(collision);
+    const fresh = monaco.editor.createModel(content, language, uri);
+    if (loaded) modelDocuments.set(fresh, loaded);
     fresh.updateOptions({
       tabSize: useSettingsStore.getState().settings.tabSize,
     });
     modelsRef.current.set(key, fresh);
-    if (session) void didOpen(session, lspUriForModel(fresh), language, content);
+    if (session) void didOpen(session, lspUriForModel(fresh), language, lspText(content));
   }, []);
 
   // Create the single editor instance once.
@@ -289,6 +296,55 @@ export default function MonacoEditor() {
       );
     });
 
+    const opener = monaco.editor.registerEditorOpener({
+      openCodeEditor(source, resource, position) {
+        if (resource.scheme !== "file") return false;
+        const workspace = useWorkspaceStore.getState();
+        const path = workspaceDocumentPath(resource.fsPath, workspace.rootPath);
+        if (!path) return false;
+        const current = source.getModel();
+        if (current && lspUriForModel(current) === resource.toString() &&
+            current.uri.toString() === resource.toString()) return false;
+        const target = position && ("startLineNumber" in position
+          ? { line: position.startLineNumber, column: position.startColumn }
+          : { line: position.lineNumber, column: position.column });
+        workspace.requestOpenFile(path, target);
+        return true;
+      },
+    });
+
+    setLspChangeFlusher(flushLspChange);
+    setDocumentSavedListener((path, saved) => {
+      const model = modelsRef.current.get(path);
+      if (!model || model.isDisposed()) return;
+      const session = getSession(model.getLanguageId());
+      if (!session) return;
+      const uri = lspUriForModel(model);
+      flushLspChange(uri);
+      didSave(session, uri, lspText(saved));
+    });
+
+    // Bulk edits (for example Rename Symbol) can also change an inactive
+    // model. The editor's content event only covers the currently bound one.
+    // Model-owned listeners are released when their model is disposed.
+    const modelSub = monaco.editor.onDidCreateModel((model) => {
+      model.onDidChangeContent(() => {
+        if (editor.getModel() === model) return;
+        for (const [path, open] of modelsRef.current) {
+          if (open !== model) continue;
+          const text = modelSnapshot(model);
+          useEditorStore.getState().updateContent(path, text);
+          const session = getSession(model.getLanguageId());
+          if (session) {
+            const uri = lspUriForModel(model);
+            flushLspChange(uri);
+            didChange(session, uri, ++lspChangeVersion, lspText(text));
+          }
+          break;
+        }
+      });
+    });
+
     const changeSub = editor.onDidChangeModelContent((event) => {
       const path = currentPathRef.current;
       const model = editor.getModel();
@@ -320,33 +376,40 @@ export default function MonacoEditor() {
       const session = getSession(model.getLanguageId());
       if (session) {
         const uri = lspUriForModel(model);
-        // Debounce per-URI: a burst of typing yields ONE didChange with the
-        // latest text, and edits to other documents never clear this one.
-        const changes: LspContentChange[] = event.changes.map((change) => ({
-          range: {
-            start: {
-              line: change.range.startLineNumber - 1,
-              character: change.range.startColumn - 1,
-            },
-            end: {
-              line: change.range.endLineNumber - 1,
-              character: change.range.endColumn - 1,
-            },
-          },
-          rangeLength: change.rangeLength,
-          text: change.text,
-        }));
+        if (!session.openDocs.has(uri)) return; // didOpen will snapshot the live model.
         const previous = pendingLspChanges.current.get(uri);
-        pendingLspChanges.current.set(uri, {
-          session,
-          model,
-          changes:
-            previous?.model === model
-              ? [...previous.changes, ...changes]
-              : changes,
-        });
+        const changes = previous?.model === model && previous.session === session
+          ? previous.changes
+          : [];
+        // Full-sync servers need only a model reference. Append incremental
+        // edits in Monaco order without copying the entire batch per key.
+        if (supportsIncrementalSync(session)) {
+          for (const change of event.changes) {
+            changes.push({
+              range: {
+                start: {
+                  line: change.range.startLineNumber - 1,
+                  character: change.range.startColumn - 1,
+                },
+                end: {
+                  line: change.range.endLineNumber - 1,
+                  character: change.range.endColumn - 1,
+                },
+              },
+              rangeLength: change.rangeLength,
+              text: change.text,
+            });
+          }
+        }
+        pendingLspChanges.current.set(uri, { session, model, changes });
         const existing = lspChangeTimers.current.get(uri);
         if (existing) clearTimeout(existing);
+        // Sustained edits or multi-cursor operations may never leave a
+        // debounce gap. Bound the number of retained incremental changes.
+        if (changes.length >= 512) {
+          flushLspChange(uri);
+          return;
+        }
         lspChangeTimers.current.set(
           uri,
           setTimeout(() => flushLspChange(uri), LSP_DIDCHANGE_DEBOUNCE_MS),
@@ -379,6 +442,10 @@ export default function MonacoEditor() {
     return () => {
       unsubTheme();
       unsubSettings();
+      setDocumentSavedListener(null);
+      setLspChangeFlusher(null);
+      opener.dispose();
+      modelSub.dispose();
       changeSub.dispose();
       selSub.dispose();
       cursorSub.dispose();
@@ -425,6 +492,7 @@ export default function MonacoEditor() {
           !candidate.isDisposed() &&
           doc !== undefined &&
           isTextDoc(doc) &&
+          modelDocuments.get(candidate)?.instanceId === doc.instanceId &&
           doc.language === candidate.getLanguageId(),
         (displaced) => {
           const displacedUri = lspUriForModel(displaced);
@@ -452,7 +520,7 @@ export default function MonacoEditor() {
       // grammar (undo history is lost in that case — known limitation).
       if (!model) continue;
       const oldUri = lspUriForModel(model);
-      const newUri = monaco.Uri.file(move.to).toString();
+      const newUri = monaco.Uri.file(documentPath(move.to)).toString();
       // Deliver the outgoing URI's pending edit before the server forgets it.
       flushLspChange(oldUri);
       // The model (and thus its view state) survives the rename — re-key it too.
@@ -476,6 +544,39 @@ export default function MonacoEditor() {
     }
   }, [lastDocMoves, flushLspChange]);
 
+  // Dispose models for documents that were closed (runs only when the open set
+  // changes, not on every keystroke).
+  useEffect(() => {
+    const open = new Map(
+      useEditorStore.getState().docs.filter(isTextDoc).map((d) => [d.path, d.instanceId]),
+    );
+    for (const [path, model] of modelsRef.current) {
+      if (!open.has(path) || open.get(path) !== modelDocuments.get(model)?.instanceId) {
+        const uri = lspUriForModel(model);
+        // Drop any pending debounced change for this doc so its timer can't fire
+        // after didClose (a no-op now that didChange is gated on openDocs, but we
+        // also avoid leaking the timer/payload until the whole editor unmounts).
+        const timer = lspChangeTimers.current.get(uri);
+        if (timer) {
+          clearTimeout(timer);
+          lspChangeTimers.current.delete(uri);
+        }
+        pendingLspChanges.current.delete(uri);
+        if (pendingStoreWrite?.path === path) pendingStoreWrite = null;
+        const session = getSession(model.getLanguageId());
+        if (session) void didClose(session, uri);
+        if (editorRef.current?.getModel() === model) {
+          editorRef.current.setModel(null);
+          currentPathRef.current = null;
+        }
+        clearLspUriOverride(model);
+        model.dispose();
+        modelsRef.current.delete(path);
+        viewStatesRef.current.delete(path);
+      }
+    }
+  }, [openPaths]);
+
   // Bind the active document's model to the editor.
   useEffect(() => {
     const editor = editorRef.current;
@@ -495,8 +596,7 @@ export default function MonacoEditor() {
       currentPathRef.current = null;
       return;
     }
-    // Read the doc lazily (content/language are only needed at model creation);
-    // this effect intentionally does NOT subscribe to doc content.
+    // Read live content after flushing any debounced writes.
     const doc = useEditorStore.getState().docs.find((d) => d.path === activePath);
     if (!doc || !isTextDoc(doc)) {
       editor.setModel(null);
@@ -506,7 +606,7 @@ export default function MonacoEditor() {
     }
     let model = modelsRef.current.get(activePath);
     if (!model) {
-      const uri = monaco.Uri.file(doc.path);
+      const uri = monaco.Uri.file(documentPath(doc.path));
       // A prior same-language rename leaves the renamed doc's model keyed under
       // its NEW path but still holding its OLD (immutable) URI. Opening a brand
       // new file at that freed old path would collide with that orphan and make
@@ -515,6 +615,10 @@ export default function MonacoEditor() {
       const colliding = monaco.editor.getModel(uri);
       if (colliding && !colliding.isDisposed()) rehomeStaleModel(colliding);
       const created = monaco.editor.createModel(doc.content, doc.language, uri);
+      modelDocuments.set(created, {
+        instanceId: doc.instanceId,
+        reloadVersion: doc.reloadVersion,
+      });
       modelsRef.current.set(activePath, created);
       created.updateOptions({
         tabSize: useSettingsStore.getState().settings.tabSize,
@@ -529,14 +633,14 @@ export default function MonacoEditor() {
           useSettingsStore.getState().settings.runtimePaths.julia || null;
         void ensureServer(doc.language, rootPath, juliaRuntimePath).then(
           (session) => {
-            if (!session) return;
+            if (!session?.initialized || created.isDisposed() ||
+                session.openDocs.has(lspUriForModel(created))) return;
             const liveDoc = useEditorStore
               .getState()
               .docs.find((candidate) => candidate.path === openedPath);
             if (
               !liveDoc ||
               !isTextDoc(liveDoc) ||
-              created.isDisposed() ||
               modelsRef.current.get(openedPath) !== created
             ) {
               return;
@@ -597,58 +701,21 @@ export default function MonacoEditor() {
   // Existing Monaco models do not subscribe to content, so explicitly sync only
   // on reloadVersion changes to avoid re-running this effect on every keystroke.
   useEffect(() => {
-    // Commit any debounced active-doc edit FIRST. This effect fires on ANY open
-    // doc's reloadVersion bump (e.g. a DIFFERENT file changed on disk), and that
-    // bump can land in a later task than the watcher's flush (the clean-text
-    // reload awaits readFile). Without flushing here, the setValue below would
-    // overwrite the active model with the store's lagged content, discarding the
-    // user's un-flushed keystrokes. After the flush the active dirty doc has
-    // model.getValue() === doc.content and is skipped by the guard below.
     flushPendingStoreWrite();
-    for (const doc of useEditorStore.getState().docs.filter(isTextDoc)) {
+    for (const doc of useEditorStore.getState().docs) {
+      if (!isTextDoc(doc)) continue;
       const model = modelsRef.current.get(doc.path);
-      if (!model || model.getValue() === doc.content) continue;
-      const uri = lspUriForModel(model);
-      const isActiveModel = editorRef.current?.getModel() === model;
-      flushLspChange(uri);
+      // Opening a tab must not materialize every other model's text. Only
+      // the watcher can advance a text document's reload version.
+      if (!model) continue;
+      const loaded = modelDocuments.get(model);
+      if (!loaded || loaded.reloadVersion === doc.reloadVersion) continue;
+      loaded.reloadVersion = doc.reloadVersion;
+      if (doc.content !== doc.savedContent || modelSnapshot(model) === doc.content) continue;
+      flushLspChange(lspUriForModel(model));
       model.setValue(doc.content);
-      if (!isActiveModel) {
-        const session = getSession(model.getLanguageId());
-        if (session) {
-          void didChange(session, uri, (lspChangeVersion += 1), doc.content);
-        }
-      }
     }
-  }, [reloadVersions, flushLspChange]);
-
-  // Dispose models for documents that were closed (runs only when the open set
-  // changes, not on every keystroke).
-  useEffect(() => {
-    const open = new Set(
-      useEditorStore.getState().docs.filter(isTextDoc).map((d) => d.path),
-    );
-    for (const [path, model] of modelsRef.current) {
-      if (!open.has(path)) {
-        const uri = lspUriForModel(model);
-        // Drop any pending debounced change for this doc so its timer can't fire
-        // after didClose (a no-op now that didChange is gated on openDocs, but we
-        // also avoid leaking the timer/payload until the whole editor unmounts).
-        const timer = lspChangeTimers.current.get(uri);
-        if (timer) {
-          clearTimeout(timer);
-          lspChangeTimers.current.delete(uri);
-        }
-        pendingLspChanges.current.delete(uri);
-        if (pendingStoreWrite?.path === path) pendingStoreWrite = null;
-        const session = getSession(model.getLanguageId());
-        if (session) void didClose(session, uri);
-        clearLspUriOverride(model);
-        model.dispose();
-        modelsRef.current.delete(path);
-        viewStatesRef.current.delete(path);
-      }
-    }
-  }, [openPaths]);
+  }, [openPaths, reloadVersions, flushLspChange]);
 
   return <div className="monaco-host" ref={hostRef} />;
 }

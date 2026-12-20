@@ -21,12 +21,9 @@ export function ImageViewer({ path }: { path: string }) {
     (async () => {
       try {
         const bytes = await readFileBytes(path);
+        if (cancelled) return;
         const mime = imageMimeForPath(path) ?? "application/octet-stream";
         objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-        if (cancelled) {
-          URL.revokeObjectURL(objectUrl);
-          return;
-        }
         setUrl(objectUrl);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
@@ -57,6 +54,7 @@ export function ImageViewer({ path }: { path: string }) {
         <img
           className="image-preview"
           src={url}
+          onError={() => setError(`Cannot decode ${baseName(path)}`)}
           alt={baseName(path)}
           title={path}
           draggable={false}

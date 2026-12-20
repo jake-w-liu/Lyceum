@@ -22,6 +22,8 @@ export interface TreeData {
   selectedPaths: string[];
   anchorPath: string | null;
   focusedPath: string | null;
+  /** Keep a reveal request across sidebar mount and lazy directory loads. */
+  revealPath: string | null;
   deleteUndoStack: TrashBatch[];
   deleteRedoStack: TrashBatch[];
   /**
@@ -86,6 +88,7 @@ export const initialTreeData: TreeData = {
   selectedPaths: [],
   anchorPath: null,
   focusedPath: null,
+  revealPath: null,
   deleteUndoStack: [],
   deleteRedoStack: [],
   createRequest: null,
@@ -221,7 +224,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   clearDeleteHistory: () => set({ deleteUndoStack: [], deleteRedoStack: [] }),
   requestCreate: (kind) => set({ createRequest: kind }),
   consumeCreateRequest: () => set({ createRequest: null }),
-  reset: () => set(initialTreeData, false),
+  // Keep the generation monotonic. Reads from an old workspace may resolve
+  // after a reset, including when the same root was opened again.
+  reset: () => set((s) => ({ ...initialTreeData, refreshNonce: s.refreshNonce + 1 })),
 }));
 
 function uniquePaths(paths: string[]): string[] {

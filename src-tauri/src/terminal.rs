@@ -340,8 +340,9 @@ fn terminal_command(shell: Option<&str>, env_shell: Option<String>) -> CommandBu
     cmd
 }
 
-fn normalize_terminal_input(data: &str) -> Vec<u8> {
-    data.as_bytes().to_vec()
+fn normalize_terminal_input(data: String) -> Vec<u8> {
+    // The IPC payload is already owned UTF-8, including for large pastes.
+    data.into_bytes()
 }
 
 /// Spawn a new PTY session running a shell, streaming its output to the frontend.
@@ -585,7 +586,7 @@ pub fn terminal_write(
     // Never wait for capacity here: this command executes on the macOS UI
     // thread. A full bounded queue means the child is already not consuming
     // input; report backpressure instead of freezing the whole window.
-    enqueue_terminal_input(&input, normalize_terminal_input(&data))
+    enqueue_terminal_input(&input, normalize_terminal_input(data))
 }
 
 /// Release terminal output flow-control slots after xterm has parsed the data.
@@ -1064,8 +1065,8 @@ mod tests {
 
     #[test]
     fn preserves_terminal_input_bytes() {
-        assert_eq!(normalize_terminal_input("abc\x7fd"), b"abc\x7fd");
-        assert_eq!("λ".as_bytes(), normalize_terminal_input("λ"));
+        assert_eq!(normalize_terminal_input("abc\x7fd".into()), b"abc\x7fd");
+        assert_eq!("λ".as_bytes(), normalize_terminal_input("λ".into()));
     }
 
     #[cfg(unix)]

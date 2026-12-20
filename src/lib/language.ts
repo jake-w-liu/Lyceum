@@ -52,5 +52,7 @@ export function languageForPath(path: string): string {
     return "plaintext";
   }
   const ext = name.slice(dot + 1).toLowerCase();
-  return EXTENSION_LANGUAGES[ext] ?? "plaintext";
+  return Object.prototype.hasOwnProperty.call(EXTENSION_LANGUAGES, ext)
+    ? EXTENSION_LANGUAGES[ext]
+    : "plaintext";
 }

@@ -13,6 +13,7 @@ import { useCommandKeybindings } from "./hooks/useCommandKeybindings";
 import { useMenuCommands } from "./hooks/useMenuCommands";
 import { useOpenFileBridge } from "./hooks/useOpenFileBridge";
 import { useWorkspaceFileWatcher } from "./hooks/useWorkspaceFileWatcher";
+import { useWorkspaceStore } from "./state/workspaceStore";
 import { useWorkspaceLifecycle } from "./hooks/useWorkspaceLifecycle";
 import {
   BOTTOM_MAX_HEIGHT,
@@ -99,6 +100,7 @@ export default function App() {
   // Load persisted settings + restore the last workspace once on startup.
   useEffect(() => {
     void (async () => {
+      const { rootChangeSeq } = useWorkspaceStore.getState();
       await loadSettings();
       await loadKeybindings();
       // Apply the persisted window zoom and keep it synced to the setting.
@@ -107,7 +109,7 @@ export default function App() {
       // Resolve a launch-dir or persisted workspace as one guarded startup
       // operation. An explicit Open Folder action made while startup I/O is
       // pending must never be overwritten by the late result.
-      await initializeWorkspace();
+      await initializeWorkspace(rootChangeSeq);
     })();
   }, []);
 

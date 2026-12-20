@@ -42,7 +42,7 @@ impl FileWriteManager {
         ))
     }
 
-    fn release_gate(&self, path: &Path, gate: &Arc<Mutex<()>>) {
+    fn release_gate(&self, path: &Path, gate: Arc<Mutex<()>>) {
         // Cleanup is intentionally best-effort. The write has already finished,
         // so a poisoned registry must not report a false save failure and tempt
         // the caller to repeat a successfully committed write.
@@ -51,12 +51,15 @@ impl FileWriteManager {
         };
         let is_current_gate = gates
             .get(path)
-            .is_some_and(|current| Arc::ptr_eq(current, gate));
+            .is_some_and(|current| Arc::ptr_eq(current, &gate));
         // At two references, only this function and the registry own the gate:
         // there are no queued writers that could still depend on the entry.
-        if is_current_gate && Arc::strong_count(gate) == 2 {
+        if is_current_gate && Arc::strong_count(&gate) == 2 {
             gates.remove(path);
         }
+        // Relinquish our reference under the registry lock. Otherwise two
+        // finishing writers can both count the other and leave an idle gate.
+        drop(gate);
     }
 
     fn with_path_gate<T>(
@@ -70,7 +73,7 @@ impl FileWriteManager {
             .map_err(|_| format!("file-write gate is poisoned: {}", path.display()))?;
         let result = operation();
         drop(guard);
-        self.release_gate(path, &gate);
+        self.release_gate(path, gate);
         result
     }
 }
@@ -105,7 +108,13 @@ fn human_size(bytes: u64) -> String {
 /// an over-limit one without reading the remainder.
 pub(crate) fn read_bytes_capped(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
+    // Reserve the expected file and the growth probe, so a large PDF does
+    // not have to be copied through successively larger allocations.
+    let expected = file.metadata()?.len().min(limit);
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(expected as usize + 1)
+        .map_err(std::io::Error::other)?;
     Read::by_ref(&mut file)
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -158,6 +167,40 @@ fn read_file_impl(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Validate the old file before replacing it without retaining another
+/// document-sized buffer. Only an incomplete UTF-8 suffix (up to three bytes)
+/// crosses chunk boundaries. Still enforce the size cap if the file grows.
+fn existing_file_is_utf8(reader: impl Read, limit: u64) -> std::io::Result<bool> {
+    let mut reader = reader.take(limit + 1);
+    // Large enough to amortize system calls, small relative to the editor cap.
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry = 0;
+    loop {
+        let n = match reader.read(&mut buf[carry..]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if reader.limit() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "existing file grew beyond the editor size limit",
+            ));
+        }
+        if n == 0 {
+            return Ok(carry == 0);
+        }
+        let end = carry + n;
+        match std::str::from_utf8(&buf[..end]) {
+            Ok(_) => carry = 0,
+            Err(error) if error.error_len().is_none() => {
+                buf.copy_within(error.valid_up_to()..end, 0);
+                carry = end - error.valid_up_to();
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 /// Write a string to a file (creating parent dirs as needed). The write is
 /// atomic: contents go to a sibling temp file that is flushed and fsynced, then
 /// renamed over the target, so the on-disk file is always either the complete
@@ -190,7 +233,6 @@ fn write_file_impl(path_ref: &Path, content: &str) -> Result<(), String> {
     // editing and the first save of a UTF-8 file proceed as before. Other read
     // failures are surfaced: treating "permission denied" as absence would replace
     // an unreadable existing file and destroy bytes the editor never loaded.
-    // `std::fs::read` follows symlinks, matching `read_file`.
     match std::fs::metadata(path_ref) {
         Ok(meta) => {
             if !meta.is_file() {
@@ -204,9 +246,10 @@ fn write_file_impl(path_ref: &Path, content: &str) -> Result<(), String> {
                     human_size(MAX_TEXT_FILE_SIZE)
                 ));
             }
-            let existing = read_bytes_capped(path_ref, MAX_TEXT_FILE_SIZE)
+            let valid = std::fs::File::open(path_ref)
+                .and_then(|file| existing_file_is_utf8(file, MAX_TEXT_FILE_SIZE))
                 .map_err(|e| format!("cannot read existing file {}: {e}", path_ref.display()))?;
-            if std::str::from_utf8(&existing).is_err() {
+            if !valid {
                 return Err(format!(
                     "{}: refusing to save — the file is not valid UTF-8, and saving would corrupt its contents",
                     path_ref.display()
@@ -439,14 +482,13 @@ mod tests {
         );
         drop(guard);
 
-        manager.release_gate(path, &first);
+        manager.release_gate(path, first);
         assert_eq!(
             manager.path_gates.lock().unwrap().len(),
             1,
             "a gate with another writer reference must remain registered"
         );
-        drop(second);
-        manager.release_gate(path, &first);
+        manager.release_gate(path, second);
         assert!(
             manager.path_gates.lock().unwrap().is_empty(),
             "an idle gate must not leak into the registry"
@@ -525,6 +567,26 @@ mod tests {
             "an unreadable existing file must not be replaced"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn save_validation_handles_split_utf8_truncation_and_growth() {
+        for split in 1..=3 {
+            let bytes = format!("{}😀ß文", "x".repeat(64 * 1024 - split)).into_bytes();
+            let size = bytes.len() as u64;
+            assert!(existing_file_is_utf8(&bytes[..], size).unwrap());
+            assert!(!existing_file_is_utf8(&bytes[..65536], size).unwrap());
+            assert_eq!(
+                existing_file_is_utf8(&bytes[..], size - 1)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::FileTooLarge
+            );
+            let mut invalid = bytes;
+            invalid[65536] = 0;
+            assert!(!existing_file_is_utf8(&invalid[..], size).unwrap());
+        }
+        assert!(existing_file_is_utf8(&[][..], 0).unwrap());
     }
 
     #[test]

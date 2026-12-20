@@ -182,7 +182,7 @@ export function registerBuiltinCommands(): void {
     category: "Editor",
     run: () => {
       const active = useEditorStore.getState().activePath;
-      if (active) useEditorStore.getState().closeOtherDocs(active);
+      if (active) return useEditorStore.getState().closeOtherDocs(active);
     },
   });
   commandRegistry.register({
@@ -191,7 +191,7 @@ export function registerBuiltinCommands(): void {
     category: "Editor",
     run: () => {
       const active = useEditorStore.getState().activePath;
-      if (active) useEditorStore.getState().closeDocsToRight(active);
+      if (active) return useEditorStore.getState().closeDocsToRight(active);
     },
   });
   commandRegistry.register({
@@ -368,6 +368,26 @@ export function registerBuiltinCommands(): void {
     run: () => runEditorAction("editor.action.quickOutline"),
   });
 
+  // Keyboard gestures stay with Monaco. Expose the same operations to the
+  // command palette and to user keybindings by their documented Lyceum ids.
+  for (const [id, title, action] of [
+    ["find", "Find in File", "actions.find"],
+    ["goToDefinition", "Go to Definition", "editor.action.revealDefinition"],
+    ["findReferences", "Find References", "editor.action.goToReferences"],
+    ["toggleLineComment", "Toggle Line Comment", "editor.action.commentLine"],
+    ["moveLineUp", "Move Line Up", "editor.action.moveLinesUpAction"],
+    ["moveLineDown", "Move Line Down", "editor.action.moveLinesDownAction"],
+    ["duplicateLineUp", "Duplicate Line Up", "editor.action.copyLinesUpAction"],
+    ["duplicateLineDown", "Duplicate Line Down", "editor.action.copyLinesDownAction"],
+  ]) {
+    commandRegistry.register({
+      id: `editor.${id}`,
+      title,
+      category: "Editor",
+      run: () => runEditorAction(action),
+    });
+  }
+
   // --- Workspace search ---
   commandRegistry.register({
     id: "workbench.searchWorkspace",
@@ -456,21 +476,20 @@ export function registerBuiltinCommands(): void {
     run: () => {
       const doc = getActiveDoc(useEditorStore.getState());
       const root = useWorkspaceStore.getState().rootPath;
-      if (doc && root && doc.path.startsWith(root)) {
-        const rel = doc.path.slice(root.length).replace(/^[/\\]/, "");
-        const segments = rel.split(/[/\\]/).slice(0, -1);
-        // Tree node keys use the backend's native separator ("\" on Windows), so
-        // rebuild ancestor keys with the separator the path already uses — a
-        // hard-coded "/" would never match a "\"-keyed node, so the containing
-        // folders would not expand on Windows.
+      if (doc && root) {
         const sep = root.includes("\\") ? "\\" : "/";
-        const ancestors = [root];
-        let cur = root;
-        for (const segment of segments) {
-          cur = `${cur}${sep}${segment}`;
-          ancestors.push(cur);
+        const prefix = root.endsWith(sep) ? root : root + sep;
+        if (doc.path.startsWith(prefix)) {
+          const pieces = doc.path.slice(prefix.length).split(sep);
+          const ancestors = [root];
+          for (let i = 1; i < pieces.length; i++) {
+            ancestors.push(prefix + pieces.slice(0, i).join(sep));
+          }
+          const tree = useTreeStore.getState();
+          tree.expandPaths(ancestors);
+          tree.selectSingle(doc.path);
+          useTreeStore.setState({ revealPath: doc.path });
         }
-        useTreeStore.getState().expandPaths(ancestors);
       }
       layout().setSidebarVisible(true);
       layout().setActiveView("explorer");

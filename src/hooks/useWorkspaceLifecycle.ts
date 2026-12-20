@@ -15,14 +15,14 @@ import {
 } from "../state/lspStatusStore";
 import { initialPreviewData, usePreviewStore } from "../state/previewStore";
 import { initialSearchData, useSearchStore } from "../state/searchStore";
-import { initialTreeData, useTreeStore } from "../state/treeStore";
+import { useTreeStore } from "../state/treeStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { flushSettingsPersistence } from "../lib/settingsPersistence";
 
 export function resetWorkspaceScopedUi(): void {
   useEditorStore.setState(initialEditorData, false);
   usePreviewStore.setState(initialPreviewData, false);
-  useTreeStore.setState(initialTreeData, false);
+  useTreeStore.getState().reset();
   useSearchStore.setState(initialSearchData, false);
   // clear() also bumps the git refresh sequence so an in-flight status query for
   // the previous workspace root cannot land later and repaint stale decorations.

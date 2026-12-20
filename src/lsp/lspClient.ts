@@ -17,6 +17,7 @@ export interface LspSession {
   languageId: string;
   rpc: RpcClient;
   ready: Promise<void>;
+  initialized: boolean;
   unlistens: UnlistenFn[];
   openDocs: Set<string>;
   /**
@@ -50,6 +51,24 @@ export function supportsIncrementalSync(session: LspSession): boolean {
 }
 
 const sessions = new Map<string, LspSession>();
+const restarts = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelRestart(languageId: string): void {
+  clearTimeout(restarts.get(languageId));
+  restarts.delete(languageId);
+}
+
+function detach(session: LspSession): void {
+  for (const off of session.unlistens.splice(0)) off();
+}
+
+async function stopInstance(id: string): Promise<void> {
+  try {
+    await lspStop(id);
+  } catch (error) {
+    console.warn("Failed to stop language server", id, error);
+  }
+}
 
 // Monotonic token making every spawned server's id unique, even across a
 // stop/restart of the same language. Without this, a restarted server reuses the
@@ -125,13 +144,14 @@ export async function ensureServer(
   const config = serverForLanguage(languageId);
   if (!config) return null;
 
+  cancelRestart(languageId);
   const id = `lsp-${languageId}-${(lspInstanceSeq += 1)}`;
   useLspStatusStore.getState().setStatus(languageId, "starting");
 
   const rpc = createRpcClient({ send: (message) => void lspSend(id, message) });
   rpc.onNotification("textDocument/publishDiagnostics", (params) => {
     const p = params as { uri?: string; diagnostics?: unknown[] };
-    if (p && typeof p.uri === "string") {
+    if (sessions.get(languageId) === session && p && typeof p.uri === "string") {
       diagnosticsSink?.(p.uri, p.diagnostics ?? []);
     }
   });
@@ -144,6 +164,7 @@ export async function ensureServer(
     rpc,
     // Replaced just below once the handshake promise is constructed.
     ready: Promise.resolve(),
+    initialized: false,
     unlistens,
     openDocs: new Set(),
     capabilities: {},
@@ -162,7 +183,7 @@ export async function ensureServer(
           // lifetime on every crash — matching the detach the other teardown
           // paths already do. Safe before the ownership check: a disposed
           // session's listeners are dead regardless of who owns the language now.
-          unlistens.forEach((off) => off());
+          detach(session);
           // Only an UNEXPECTED exit still owns the registry entry: stopServer
           // removes the session before killing, so this branch means a crash.
           if (sessions.get(languageId) !== session) return;
@@ -175,7 +196,8 @@ export async function ensureServer(
           // requiring a new file of that language to be opened. A session that
           // was itself the restart is never restarted again (no crash loop).
           if (session.restarted) return;
-          setTimeout(() => {
+          const timer = setTimeout(() => {
+            restarts.delete(languageId);
             if (sessions.has(languageId)) return; // already restarted elsewhere
             // Nothing of this language open anymore (e.g. editor unmounted and
             // stopped the servers): a restart would leak a headless server.
@@ -184,6 +206,7 @@ export async function ensureServer(
               isRestart: true,
             }).catch(() => {});
           }, RESTART_DELAY_MS);
+          restarts.set(languageId, timer);
         }),
       );
       // A concurrent stopServer (e.g. the editor unmounting during a cold-start
@@ -192,54 +215,39 @@ export async function ensureServer(
       // nothing got torn down — detect that here and self-clean instead of leaking
       // the listeners AND spawning a server the user already asked to stop.
       if (sessions.get(languageId) !== session) {
-        unlistens.forEach((off) => off());
+        detach(session);
         rpc.dispose("stopped during startup");
         return;
       }
       if (rootPath) await authorizeWorkspaceRoot(rootPath);
+      if (sessions.get(languageId) !== session) return;
       await lspStart(id, config.id, rootPath, juliaPath);
-      // Stopped during the start IPC: the server we just spawned would be a zombie
-      // (stop's lspStop ran before it existed). Kill it — but only if no newer
-      // session now owns this language id, since a replacement's lspStart already
-      // superseded ours in the Rust manager.
+      // A stop can beat the start IPC. The backend key includes the unique
+      // instance id, so a replacement cannot reap this process for us.
       if (sessions.get(languageId) !== session) {
-        unlistens.forEach((off) => off());
+        detach(session);
         rpc.dispose("stopped during startup");
-        if (!sessions.has(languageId)) void lspStop(id);
+        await stopInstance(id);
         return;
       }
       const initResult = await rpc.request<{
         capabilities?: Record<string, unknown>;
       }>("initialize", buildInitializeParams(rootPath));
-      // A concurrent stopServer during the (possibly slow) initialize round-trip
-      // may have removed and killed this session while the live server still
-      // answered initialize over the same pipe. Re-check ownership before
-      // mutating session/global state — otherwise we'd set status "ready" for a
-      // language with no running server (stuck-ready desync). Mirrors the
-      // post-lspStart guard above.
-      if (sessions.get(languageId) !== session) {
-        unlistens.forEach((off) => off());
-        rpc.dispose("stopped during startup");
-        if (!sessions.has(languageId)) void lspStop(id);
-        return;
-      }
+      if (sessions.get(languageId) !== session) return;
       session.capabilities = initResult?.capabilities ?? {};
       rpc.notify("initialized", {});
-      useLspStatusStore.getState().setStatus(languageId, "ready");
-      // Tell the fresh server about every already-open document of this
-      // language. Models created AFTER the session didOpen themselves, but a
-      // session started when models already exist (a crash restart, or a slow
-      // first start racing multiple opens) must sync them here. `void`: didOpen
-      // awaits session.ready (this function), so it proceeds right after the
-      // handshake settles; awaiting it here would deadlock.
+      session.initialized = true;
+      // Snapshot live models only now. Replaying pre-initialize incremental
+      // edits against these same snapshots would apply each edit twice.
       for (const doc of openDocsProvider?.(languageId) ?? []) {
-        void didOpen(session, doc.uri, doc.languageId, doc.text);
+        didOpen(session, doc.uri, doc.languageId, doc.text);
       }
+      useLspStatusStore.getState().setStatus(languageId, "ready");
     } catch (e) {
       // Start/initialize failed (e.g. server binary missing OR a started server
       // that never answers initialize within the cap): tear everything down and
       // un-cache so a later open retries cleanly instead of reusing a dead session.
-      unlistens.forEach((off) => off());
+      detach(session);
       rpc.dispose("lsp init failed");
       // Only downgrade to "error" / un-cache when this session STILL owns the
       // language — a concurrent stopServer (which already set "off" and disposed
@@ -248,73 +256,71 @@ export async function ensureServer(
         useLspStatusStore.getState().setStatus(languageId, "error");
         sessions.delete(languageId);
       }
-      void lspStop(id);
+      await stopInstance(id);
       throw e instanceof Error ? e : new Error(String(e));
     }
   })();
   session.ready = ready;
   // Defensive: ensure the ready rejection is never an unhandled rejection even
-  // if no caller awaits it (didOpen/didChange await it in try/catch).
+  // if no caller awaits it.
   void ready.catch(() => {});
   return session;
 }
 
-export async function didOpen(
+// These notifications are synchronous so a provider or a save can flush
+// pending edits before issuing a request, even within the same event turn.
+export function didOpen(
   session: LspSession,
   uri: string,
   languageId: string,
   text: string,
-): Promise<void> {
-  try {
-    await session.ready;
-  } catch {
-    return;
-  }
-  if (session.openDocs.has(uri)) return;
+): void {
+  if (!session.initialized || sessions.get(languageId) !== session || session.openDocs.has(uri)) return;
   session.openDocs.add(uri);
   session.rpc.notify("textDocument/didOpen", {
     textDocument: { uri, languageId, version: 1, text },
   });
 }
 
-export async function didChange(
+function ownsDocument(session: LspSession, uri: string): boolean {
+  return sessions.get(session.languageId) === session && session.openDocs.has(uri);
+}
+
+export function didChange(
   session: LspSession,
   uri: string,
   version: number,
   change: string | LspContentChange[],
-): Promise<void> {
-  try {
-    await session.ready;
-  } catch {
-    return;
-  }
-  // Only send a change for a doc the server was told is open. Without this, a
-  // debounced flush that lost a race with didClose (tab closed mid-debounce)
-  // would send didChange AFTER didClose, and a change that resumed before its
-  // didOpen would send didChange BEFORE didOpen — both LSP protocol violations.
-  // Dropping it is safe: each didChange carries the full text, so the next one
-  // after a (re)didOpen is complete.
-  if (!session.openDocs.has(uri)) return;
+): void {
+  if (!ownsDocument(session, uri)) return;
   session.rpc.notify("textDocument/didChange", {
     textDocument: { uri, version },
     contentChanges: typeof change === "string" ? [{ text: change }] : change,
   });
 }
 
-/** Notify the server a document closed and stop tracking it (bounds openDocs). */
-export async function didClose(session: LspSession, uri: string): Promise<void> {
-  try {
-    await session.ready;
-  } catch {
-    return;
-  }
-  if (!session.openDocs.delete(uri)) return;
+export function didSave(session: LspSession, uri: string, text: string): void {
+  if (!ownsDocument(session, uri)) return;
+  const sync = session.capabilities.textDocumentSync;
+  if (!sync || typeof sync !== "object") return;
+  const save = (sync as { save?: boolean | { includeText?: boolean } }).save;
+  if (!save) return;
+  session.rpc.notify("textDocument/didSave", {
+    textDocument: { uri },
+    ...(typeof save === "object" && save.includeText === true ? { text } : {}),
+  });
+}
+
+export function didClose(session: LspSession, uri: string): void {
+  if (!ownsDocument(session, uri)) return;
+  session.openDocs.delete(uri);
   session.rpc.notify("textDocument/didClose", { textDocument: { uri } });
 }
 
 /** Stop and dispose a language server (used for shutdown/restart). Attempts the
  * LSP shutdown/exit handshake so the server can clean up, then force-kills. */
 export async function stopServer(languageId: string): Promise<void> {
+  cancelRestart(languageId);
   const session = sessions.get(languageId);
   if (!session) return;
   // Drop from the registry first so a late exit event can't act on it and a
@@ -325,15 +331,17 @@ export async function stopServer(languageId: string): Promise<void> {
   // Best-effort graceful shutdown per the spec (shutdown request, then exit
   // notification) before the force-kill. The message listener stays attached
   // across the round-trip so the shutdown response can be routed.
-  try {
-    await withTimeout(session.rpc.request("shutdown"), 1500);
-    session.rpc.notify("exit");
-    await delay(150);
-  } catch {
-    // Server unready or unresponsive — fall through to the force-kill below.
+  if (session.initialized) {
+    try {
+      await withTimeout(session.rpc.request("shutdown"), 1500);
+      session.rpc.notify("exit");
+      await delay(150);
+    } catch {
+      // Server unresponsive — fall through to the force-kill below.
+    }
   }
 
-  session.unlistens.forEach((off) => off());
+  detach(session);
   session.rpc.dispose("stopped");
-  await lspStop(session.id);
+  await stopInstance(session.id);
 }

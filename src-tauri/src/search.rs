@@ -21,72 +21,78 @@ use crate::workspace_paths::{
 /// heap String. Mirrors the bound `lsp.rs` places on a single message.
 const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
-/// Byte offsets (each a char boundary in `line`) of up to `limit` non-overlapping
-/// case-insensitive matches of `needle_lower`, which must already be lowercased,
-/// in order. The line is case-folded AT MOST ONCE (the Unicode path), so a line
-/// with k matches costs O(line_len), not O(line_len * k) — re-folding the shrinking
-/// suffix per match froze the synchronous search command for tens of seconds on a
-/// multi-megabyte single non-ASCII line. The all-ASCII path allocates nothing.
-fn match_offsets(line: &str, needle_lower: &str, limit: usize) -> Vec<usize> {
-    let mut starts = Vec::new();
-    if needle_lower.is_empty() || limit == 0 {
-        return starts;
-    }
-    if line.is_ascii() && needle_lower.is_ascii() {
-        let hay = line.as_bytes();
-        let needle = needle_lower.as_bytes();
-        if needle.len() > hay.len() {
-            return starts;
+/// Canonicalize final sigma as in PDF find. Per-character folding also keeps
+/// expansions (İ -> i + combining dot) independent of surrounding letters.
+fn fold(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|v| if v == 'ς' { 'σ' } else { v })
+}
+
+/// Streaming Knuth-Morris-Pratt search. The prefix table and circular buffer
+/// of source byte offsets are allocated once per query, never per line. Even
+/// a single 16 MiB Unicode line needs only the last needle.len() offsets.
+struct Matcher {
+    needle: Vec<char>,
+    prefix: Vec<usize>,
+    origins: Vec<usize>,
+}
+
+impl Matcher {
+    fn new(query: &str) -> Self {
+        let needle: Vec<_> = query.chars().flat_map(fold).collect();
+        let mut prefix = vec![0; needle.len()];
+        for i in 1..needle.len() {
+            let mut k = prefix[i - 1];
+            while k > 0 && needle[i] != needle[k] {
+                k = prefix[k - 1];
+            }
+            prefix[i] = k + usize::from(needle[i] == needle[k]);
         }
-        let mut i = 0usize;
-        while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-                starts.push(i);
-                if starts.len() >= limit {
-                    return starts;
-                }
-                i += needle.len(); // non-overlapping
+        let origins = vec![0; needle.len()];
+        Self {
+            needle,
+            prefix,
+            origins,
+        }
+    }
+
+    /// Report non-overlapping matches until the caller's budget is exhausted.
+    fn scan(&mut self, line: &str, mut found: impl FnMut(usize) -> bool) {
+        let mut matched = 0;
+        let mut next = 0;
+        let mut consume = |byte, value| {
+            while matched > 0 && self.needle[matched] != value {
+                matched = self.prefix[matched - 1];
+            }
+            if self.needle[matched] != value {
+                return None;
+            }
+            self.origins[next] = byte;
+            next += 1;
+            if next == self.origins.len() {
+                next = 0;
+            }
+            matched += 1;
+            if matched < self.needle.len() {
+                return None;
+            }
+            matched = 0;
+            Some(self.origins[next])
+        };
+        for (byte, ch) in line.char_indices() {
+            let start = if ch.is_ascii() {
+                consume(byte, ch.to_ascii_lowercase())
             } else {
-                i += 1;
+                // Stop at the first match within an expansion so the next
+                // match cannot reuse part of this same original character.
+                fold(ch).find_map(|value| consume(byte, value))
+            };
+            if let Some(start) = start {
+                if !found(start) {
+                    break;
+                }
             }
         }
-        return starts;
     }
-    // Unicode: fold the whole line ONCE. `origin[b]` = byte offset in `line` of the
-    // source char that produced lowered byte `b` (always a valid `line` char
-    // boundary). Case folding is not 1:1 in length — e.g. 'İ' (U+0130) lowercases
-    // to "i\u{0307}" — so a fixed char-window scan would silently drop matches; we
-    // scan the lowercased copy and map positions back through `origin`.
-    let mut lowered = String::with_capacity(line.len());
-    let mut origin: Vec<usize> = Vec::with_capacity(line.len());
-    for (byte_idx, ch) in line.char_indices() {
-        for lc in ch.to_lowercase() {
-            for _ in 0..lc.len_utf8() {
-                origin.push(byte_idx);
-            }
-            lowered.push(lc);
-        }
-    }
-    let needle_len = needle_lower.len();
-    let mut cursor = 0usize; // byte offset within `lowered`
-    while let Some(rel) = lowered[cursor..].find(needle_lower) {
-        let mb = cursor + rel;
-        starts.push(origin[mb]);
-        if starts.len() >= limit {
-            break;
-        }
-        // Advance past the matched needle AND the remainder of the last contributing
-        // original char's lowercase expansion, so a partial-expansion match (needle
-        // "i" vs 'İ' -> "i\u{0307}") still skips the whole 'İ'. `origin` is
-        // non-decreasing, so this walks only that one char's bytes — O(line_len)
-        // total across the loop.
-        let last_src = origin[mb + needle_len - 1];
-        cursor = mb + needle_len;
-        while cursor < origin.len() && origin[cursor] == last_src {
-            cursor += 1;
-        }
-    }
-    starts
 }
 
 /// Largest per-match line snippet returned to the frontend, in bytes. A match on
@@ -96,16 +102,20 @@ fn match_offsets(line: &str, needle_lower: &str, limit: usize) -> Vec<usize> {
 /// char boundary. Column/line are still computed against the full line.
 const MAX_LINE_SNIPPET: usize = 2000;
 
-/// Truncate `line` to at most `MAX_LINE_SNIPPET` bytes on a UTF-8 char boundary.
-fn line_snippet(line: &str) -> String {
-    if line.len() <= MAX_LINE_SNIPPET {
-        return line.to_string();
+/// Keep long-line hits in the displayed snippet, with at most half the
+/// budget spent on leading context. Both ends must be UTF-8 boundaries.
+fn line_snippet(line: &str, byte: usize) -> String {
+    let mut start = byte
+        .saturating_sub(MAX_LINE_SNIPPET / 2)
+        .min(line.len().saturating_sub(MAX_LINE_SNIPPET));
+    while !line.is_char_boundary(start) {
+        start += 1;
     }
-    let mut end = MAX_LINE_SNIPPET;
-    while end > 0 && !line.is_char_boundary(end) {
+    let mut end = (start + MAX_LINE_SNIPPET).min(line.len());
+    while !line.is_char_boundary(end) {
         end -= 1;
     }
-    line[..end].to_string()
+    line[start..end].to_string()
 }
 
 /// A single matching line within a workspace file. Line and column are 1-based;
@@ -124,7 +134,7 @@ pub struct SearchMatch {
 /// `max` matches have been collected, then sorts by path then line. An empty
 /// query returns an empty vec.
 pub fn search_in_dir(root: &Path, query: &str, max: usize) -> Result<Vec<SearchMatch>, String> {
-    if query.is_empty() {
+    if query.is_empty() || max == 0 {
         return Ok(Vec::new());
     }
     let root_canonical = root
@@ -134,11 +144,8 @@ pub fn search_in_dir(root: &Path, query: &str, max: usize) -> Result<Vec<SearchM
         return Err(format!("not a directory: {}", root.display()));
     }
 
-    // Fold the needle char-by-char (NOT String::to_lowercase, which applies
-    // context-sensitive rules like the Greek final-sigma) so it uses the IDENTICAL
-    // fold as the haystack in match_offsets — otherwise a word ending in capital
-    // sigma (Σ -> ς vs σ) would never match. ASCII folding is identical either way.
-    let needle: String = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut matcher = Matcher::new(query);
+    let mut contents = String::new();
     let mut matches: Vec<SearchMatch> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     // Canonical paths of directories already walked. Guards against descending
@@ -157,6 +164,9 @@ pub fn search_in_dir(root: &Path, query: &str, max: usize) -> Result<Vec<SearchM
             continue;
         };
         for entry in read {
+            if matches.len() >= max {
+                break;
+            }
             let Ok(entry) = entry else { continue };
             let Ok(file_type) = entry.file_type() else {
                 continue;
@@ -201,10 +211,6 @@ pub fn search_in_dir(root: &Path, query: &str, max: usize) -> Result<Vec<SearchM
                 continue;
             }
 
-            if matches.len() >= max {
-                break;
-            }
-
             // Skip files too large to read into memory safely. Stat the RESOLVED
             // target (`fs::metadata` follows symlinks) rather than `entry.metadata()`
             // (which reports the symlink's own tiny size) — otherwise a symlink to a
@@ -234,50 +240,44 @@ pub fn search_in_dir(root: &Path, query: &str, max: usize) -> Result<Vec<SearchM
             // Re-enforce the cap while reading. The file can grow after metadata()
             // above; read_to_string alone would then allocate until EOF and defeat
             // the explicit 16 MiB resource bound.
-            let mut contents = String::new();
-            let contents = match std::fs::File::open(&canonical_file).and_then(|file| {
-                file.take(MAX_FILE_SIZE.saturating_add(1))
-                    .read_to_string(&mut contents)?;
-                if contents.len() as u64 > MAX_FILE_SIZE {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::FileTooLarge,
-                        "file grew beyond workspace-search size limit",
-                    ));
-                }
-                Ok(contents)
-            }) {
-                Ok(contents) => contents,
-                Err(_) => continue,
+            contents.clear();
+            // Include room for the growth probe to avoid doubling an exact-fit
+            // allocation at EOF. Reuse the buffer across the whole traversal.
+            contents.reserve_exact(meta.len() as usize + 1);
+            let Ok(file) = std::fs::File::open(&canonical_file) else {
+                continue;
             };
-            let path_str = path.to_string_lossy().to_string();
-
-            for (index, raw_line) in contents.lines().enumerate() {
+            if file
+                .take(MAX_FILE_SIZE + 1)
+                .read_to_string(&mut contents)
+                .is_err()
+                || contents.len() as u64 > MAX_FILE_SIZE
+            {
+                continue;
+            }
+            let path_str = path.to_string_lossy();
+            // Monaco keeps the BOM outside the editable first line. Rust's
+            // lines() consumes CRLF and LF, leaving standalone CRs to split.
+            let text = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+            for (index, raw_line) in text.lines().flat_map(|line| line.split('\r')).enumerate() {
                 if matches.len() >= max {
                     break;
                 }
-                // Snippet is cloned once per matching line, not once per match.
-                let snippet = line_snippet(raw_line);
-                // Report EVERY occurrence on the line (not just the first), folding
-                // the line at most once (see match_offsets) and capping at the
-                // remaining global budget. `match_offsets` returns ascending,
-                // char-boundary byte offsets, so the UTF-16 column count below is
-                // accumulated incrementally — keeping the whole line O(line_len).
                 let mut prev_byte = 0usize;
                 let mut prev_utf16 = 0u32;
-                for byte_offset in match_offsets(raw_line, &needle, max - matches.len()) {
-                    // Column is measured in UTF-16 code units, because Monaco (the
-                    // frontend editor that consumes this column) measures columns
-                    // in UTF-16 units. Counting chars (Unicode scalars) would place
-                    // the cursor too far left by one per preceding astral character.
+                matcher.scan(raw_line, |byte_offset| {
+                    // Monaco columns count UTF-16 code units, including two per
+                    // astral character. Each prefix is counted only once.
                     prev_utf16 += raw_line[prev_byte..byte_offset].encode_utf16().count() as u32;
                     prev_byte = byte_offset;
                     matches.push(SearchMatch {
-                        path: path_str.clone(),
+                        path: path_str.to_string(),
                         line: index as u32 + 1,
                         column: prev_utf16 + 1,
-                        text: snippet.clone(),
+                        text: line_snippet(raw_line, byte_offset),
                     });
-                }
+                    matches.len() < max
+                });
             }
         }
     }
@@ -750,6 +750,66 @@ mod tests {
         let matches = search_in_dir(root, "ΟΔΟΣ", 1000).expect("search");
 
         assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn lowercase_final_sigma_and_late_matches_keep_their_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = "😀".repeat(MAX_LINE_SNIPPET);
+        fs::write(
+            tmp.path().join("greek.txt"),
+            format!("{prefix}ΛΟΓΟΣ{prefix}"),
+        )
+        .unwrap();
+        let hits = search_in_dir(tmp.path(), "λογος", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].column, 1 + 2 * MAX_LINE_SNIPPET as u32);
+        assert!(hits[0].text.contains("ΛΟΓΟΣ"));
+        assert!(hits[0].text.len() <= MAX_LINE_SNIPPET);
+    }
+
+    #[test]
+    fn matches_monaco_positions_for_bom_and_mixed_line_endings() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("mixed.txt"),
+            "\u{feff}hit\r😀hit\r\nhit\n\rhit",
+        )
+        .unwrap();
+        let hits = search_in_dir(tmp.path(), "hit", 10).unwrap();
+        let positions: Vec<_> = hits.iter().map(|m| (m.line, m.column)).collect();
+        assert_eq!(positions, [(1, 1), (2, 3), (3, 1), (5, 1)]);
+        assert_eq!(hits[0].text, "hit");
+    }
+
+    #[test]
+    fn streaming_search_handles_overlapping_prefixes_and_expansions() {
+        let mut matcher = Matcher::new("aab");
+        for text in ["aaaabaab", "aabaab", "aab", "", "ab", "aaAAb", "😀aaab"] {
+            let mut got = Vec::new();
+            matcher.scan(text, |index| {
+                got.push(index);
+                true
+            });
+            let want: Vec<_> = text
+                .to_ascii_lowercase()
+                .match_indices("aab")
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(got, want, "{text}");
+        }
+        let mut got = Vec::new();
+        Matcher::new("\u{307}x").scan("İxİx", |index| {
+            got.push(index);
+            true
+        });
+        assert_eq!(got, [0, 3]);
+        got.clear();
+        Matcher::new("i").scan("İİİ", |index| {
+            got.push(index);
+            got.len() < 2
+        });
+        assert_eq!(got, [0, 2]);
     }
 
     #[test]

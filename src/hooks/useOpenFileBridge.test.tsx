@@ -26,6 +26,20 @@ beforeEach(() => {
 });
 
 describe("useOpenFileBridge", () => {
+  it("reveals an unsaved buffer without a disk read, even from preview", () => {
+    const path = "/w/live.md";
+    useEditorStore.getState().openDoc({ path, content: "", language: "markdown" });
+    useEditorStore.getState().updateContent(path, "unsaved");
+    useLayoutStore.getState().setEditorPreview(true);
+    render(<Harness />);
+    act(() => useWorkspaceStore.getState().requestOpenFile(path, { line: 1, column: 3 }));
+    expect(readFile).not.toHaveBeenCalled();
+    expect(useEditorStore.getState().docs[0].content).toBe("unsaved");
+    expect(useEditorStore.getState().pendingReveal).toEqual({ path, line: 1, column: 3 });
+    expect(useLayoutStore.getState().editorPreview).toBe(false);
+    expect(useWorkspaceStore.getState().pendingOpenPath).toBeNull();
+  });
+
   it("opens the pending file in the editor and clears the intent", async () => {
     render(<Harness />);
     act(() => {

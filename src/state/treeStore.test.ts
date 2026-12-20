@@ -65,7 +65,7 @@ describe("treeStore", () => {
     expect(get().expanded["/root/sub/deep"]).toBe(true);
   });
 
-  it("reset restores defaults", () => {
+  it("reset restores defaults and invalidates earlier directory reads", () => {
     get().setChildren("/root", [entry("a.txt")]);
     get().setExpanded("/root", true);
     get().refresh();
@@ -73,7 +73,7 @@ describe("treeStore", () => {
     expect(get().expanded).toEqual({});
     expect(get().children).toEqual({});
     expect(get().loadedAtNonce).toEqual({});
-    expect(get().refreshNonce).toBe(0);
+    expect(get().refreshNonce).toBe(2);
   });
 
   it("selects one path, toggles individual paths, and clears selection", () => {

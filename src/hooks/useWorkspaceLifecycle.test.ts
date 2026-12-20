@@ -110,6 +110,7 @@ describe("useWorkspaceLifecycle", () => {
 
   it("clears workspace-scoped UI when the workspace root changes", () => {
     seedWorkspaceScopedUi("/old");
+    const generation = useTreeStore.getState().refreshNonce;
     renderHook(() => useWorkspaceLifecycle());
 
     act(() => {
@@ -121,7 +122,9 @@ describe("useWorkspaceLifecycle", () => {
     expect(useEditorStore.getState().activePath).toBeNull();
     expect(useEditorStore.getState().selection).toBe("");
     expect(usePreviewStore.getState()).toMatchObject(initialPreviewData);
-    expect(useTreeStore.getState()).toMatchObject(initialTreeData);
+    expect(useTreeStore.getState()).toMatchObject({
+      ...initialTreeData, refreshNonce: generation + 1,
+    });
     expect(useSearchStore.getState()).toMatchObject(initialSearchData);
     expect(useGitStore.getState()).toMatchObject(initialGitData);
     expect(useLspStatusStore.getState()).toMatchObject(initialLspStatusData);

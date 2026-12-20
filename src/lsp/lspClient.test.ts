@@ -18,6 +18,7 @@ import {
   didChange,
   didClose,
   didOpen,
+  didSave,
   ensureServer,
   getSession,
   supportsIncrementalSync,
@@ -75,6 +76,48 @@ describe("ensureServer", () => {
     expect(onLspExitMock).toHaveBeenCalledTimes(1);
     expect(lspStartMock).toHaveBeenCalledTimes(1);
     expect(useLspStatusStore.getState().byLanguage.julia).toBe("ready");
+  });
+
+  it("orders change before save and sends saved text only if requested", async () => {
+    const session = (await ensureServer("julia", "/w", null))!;
+    await session.ready;
+    const uri = "file:///w/x.jl";
+    didOpen(session, uri, "julia", "old");
+    lspSendMock.mockClear();
+    didSave(session, uri, "ignored");
+    session.capabilities.textDocumentSync = { save: false };
+    didSave(session, uri, "ignored");
+    session.capabilities.textDocumentSync = { save: true };
+    didChange(session, uri, 2, "new");
+    didSave(session, uri, "new");
+    session.capabilities.textDocumentSync = { save: { includeText: true } };
+    didSave(session, uri, "exact bytes");
+    didClose(session, uri);
+    didSave(session, uri, "closed");
+    expect(sentMethods(lspSendMock.mock.calls)).toEqual([
+      "textDocument/didChange", "textDocument/didSave",
+      "textDocument/didSave", "textDocument/didClose",
+    ]);
+    const params = lspSendMock.mock.calls.map(([, raw]) => JSON.parse(raw).params);
+    expect(params[1]).toEqual({ textDocument: { uri } });
+    expect(params[2]).toEqual({ textDocument: { uri }, text: "exact bytes" });
+  });
+
+  it("reaps a late start by its original id without touching its replacement", async () => {
+    let release!: () => void;
+    lspStartMock.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const detach = vi.fn();
+    onLspExitMock.mockResolvedValueOnce(detach);
+    const old = (await ensureServer("julia", "/w", null))!;
+    await vi.waitFor(() => expect(lspStartMock).toHaveBeenCalledTimes(1));
+    await stopServer("julia");
+    const replacement = (await ensureServer("julia", "/w", null))!;
+    await replacement.ready;
+    release();
+    await old.ready;
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(lspStopMock.mock.calls).toEqual([[old.id], [old.id]]);
+    expect(getSession("julia")).toBe(replacement);
   });
 
   it("only sends didChange for docs the server was told are open", async () => {

@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../lib/ipc", () => ({ writeFile: vi.fn(async () => {}) }));
+import { useOutputStore } from "../state/outputStore";
+import { useLayoutStore } from "../state/layoutStore";
 import { writeFile } from "../lib/ipc";
 import {
   getActiveDoc,
@@ -23,6 +25,56 @@ beforeEach(() => {
 });
 
 describe("saveActiveDoc", () => {
+  it("coalesces repeated saves and never marks a reopened tab saved", async () => {
+    const path = "/w/a.ts";
+    get().openDoc({ path, content: "init", language: "typescript" });
+    get().updateContent(path, "first");
+    let release!: () => void;
+    vi.mocked(writeFile).mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+    const one = saveActiveDoc();
+    const two = saveActiveDoc();
+    get().updateContent(path, "second");
+    const count = vi.mocked(writeFile).mock.calls.length;
+    release();
+    await Promise.all([one, two]);
+    expect(count).toBe(1);
+    expect(isDirty(get().docs[0])).toBe(true);
+    await saveActiveDoc();
+    expect(vi.mocked(writeFile).mock.calls.map(([, text]) => text)).toEqual(["first", "second"]);
+    expect(get().docs[0].savedContent).toBe("second");
+
+    get().updateContent(path, "third");
+    const three = saveActiveDoc();
+    get().closeDoc(path);
+    get().openDoc({ path, content: "reopened", language: "typescript" });
+    await three;
+    expect(get().docs[0].savedContent).toBe("reopened");
+  });
+
+  it("saves the latest remaining tabs after an earlier Save All write completes", async () => {
+    for (const path of ["a", "b", "c"]) {
+      get().openDoc({ path, content: "", language: "plaintext" });
+      get().updateContent(path, "old");
+    }
+    const batch = saveAllDocs();
+    get().updateContent("b", "new");
+    get().closeDoc("c");
+    await batch;
+    expect(vi.mocked(writeFile).mock.calls).toEqual([["a", "old"], ["b", "new"]]);
+  });
+
+  it("surfaces a failed save, leaves the tab dirty, and allows a retry", async () => {
+    get().openDoc({ path: "/w/a", content: "", language: "plaintext" });
+    get().updateContent("/w/a", "new");
+    vi.mocked(writeFile).mockRejectedValueOnce(new Error("disk full"));
+    await saveActiveDoc();
+    expect(isDirty(get().docs[0])).toBe(true);
+    expect(useOutputStore.getState().lines.slice(-1)[0]).toMatch(/Failed to save .*disk full/);
+    expect(useLayoutStore.getState().activeBottomTab).toBe("output");
+    await saveActiveDoc();
+    expect(isDirty(get().docs[0])).toBe(false);
+  });
+
   it("writes the active doc and clears its dirty state", async () => {
     get().openDoc({ path: "/w/a.ts", content: "x", language: "typescript" });
     get().updateContent("/w/a.ts", "changed");

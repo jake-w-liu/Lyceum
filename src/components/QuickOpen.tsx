@@ -44,10 +44,7 @@ export function QuickOpen() {
   }, [activeModal]);
 
   useEffect(() => {
-    if (activeModal !== "quickOpen") {
-      return;
-    }
-    if (!rootPath) {
+    if (activeModal !== "quickOpen" || !rootPath) {
       setFiles([]);
       return;
     }

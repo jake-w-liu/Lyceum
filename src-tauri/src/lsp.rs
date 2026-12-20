@@ -11,7 +11,7 @@ use std::env;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -36,21 +36,71 @@ const INPUT_QUEUE_CAPACITY: usize = 64;
 /// single message is capped separately by `MAX_CONTENT_LENGTH`.
 const MAX_IN_FLIGHT_OUTPUT_MESSAGES: usize = 4;
 
-fn lsp_input_channel() -> (
-    std::sync::mpsc::SyncSender<Vec<u8>>,
-    std::sync::mpsc::Receiver<Vec<u8>>,
-) {
-    std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY)
+// A stalled pipe must not hold 64 entire documents. Allow a single
+// larger body on an empty pipe (JSON escaping can expand a 50 MiB file).
+const INPUT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+struct LspInput {
+    tx: std::sync::mpsc::SyncSender<QueuedBody>,
+    bytes: Arc<AtomicUsize>,
 }
 
-fn enqueue_lsp_input(
-    input: &std::sync::mpsc::SyncSender<Vec<u8>>,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    input.try_send(bytes).map_err(|error| match error {
-        std::sync::mpsc::TrySendError::Full(_) => "lsp server input queue full".to_string(),
-        std::sync::mpsc::TrySendError::Disconnected(_) => "lsp server input closed".to_string(),
-    })
+struct QueuedBody {
+    body: String,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedBody {
+    fn drop(&mut self) {
+        // Also releases the reservation on a failed send or broken pipe.
+        self.bytes
+            .fetch_sub(self.body.capacity(), Ordering::Relaxed);
+    }
+}
+
+fn lsp_input_channel() -> (LspInput, std::sync::mpsc::Receiver<QueuedBody>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+    (
+        LspInput {
+            tx,
+            bytes: Arc::default(),
+        },
+        rx,
+    )
+}
+
+fn enqueue_lsp_input(input: &LspInput, body: String) -> Result<(), String> {
+    const FULL: &str = "lsp server input queue full";
+    let size = body.capacity();
+    input
+        .bytes
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            if used == 0 || size <= INPUT_BYTE_BUDGET.saturating_sub(used) {
+                used.checked_add(size)
+            } else {
+                None
+            }
+        })
+        .map_err(|_| FULL.to_string())?;
+    input
+        .tx
+        .try_send(QueuedBody {
+            body,
+            bytes: input.bytes.clone(),
+        })
+        .map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => FULL.to_string(),
+            std::sync::mpsc::TrySendError::Disconnected(_) => "lsp server input closed".to_string(),
+        })
+}
+
+// A persistent small buffer coalesces header writes. Large bodies pass through
+// directly, without creating a second, framed copy of the JSON string.
+fn write_message(writer: &mut impl Write, body: &str) -> std::io::Result<()> {
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(body.as_bytes())?;
+    writer.flush()
 }
 
 /// Own the server's stdin on a dedicated thread and drain the queue in order.
@@ -58,14 +108,15 @@ fn enqueue_lsp_input(
 /// so there is exactly one consumer. Exits when the session (and with it the
 /// sender) is dropped, or when the pipe write fails because the server is gone.
 fn spawn_lsp_writer(
-    mut stdin: Box<dyn Write + Send>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stdin: Box<dyn Write + Send>,
+    rx: std::sync::mpsc::Receiver<QueuedBody>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("lyceum-lsp-write".to_string())
         .spawn(move || {
-            while let Ok(bytes) = rx.recv() {
-                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+            let mut stdin = std::io::BufWriter::new(stdin);
+            while let Ok(message) = rx.recv() {
+                if write_message(&mut stdin, &message.body).is_err() {
                     break;
                 }
             }
@@ -74,8 +125,11 @@ fn spawn_lsp_writer(
 }
 
 /// Frame a JSON-RPC body with an LSP `Content-Length` header.
-pub fn encode_message(body: &str) -> Vec<u8> {
-    format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+#[cfg(test)]
+fn encode_message(body: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, body).unwrap();
+    bytes
 }
 
 /// Incremental decoder for LSP `Content-Length`-framed messages over a stream.
@@ -92,59 +146,68 @@ impl LspDecoder {
 
     /// Pop the next complete frame's body, or `None` if one is not yet buffered.
     pub fn next_message(&mut self) -> Option<String> {
-        let sep = b"\r\n\r\n";
-        let header_end = match self.buf.windows(sep.len()).position(|w| w == sep) {
-            Some(i) => i,
-            None => {
-                // No header terminator yet. Bound how much we buffer while
-                // scanning so a misbehaving server that never emits a valid
-                // header block cannot grow the buffer without limit. 64 KiB is
-                // far above any legitimate LSP header block.
-                const MAX_HEADER: usize = 64 * 1024;
-                if self.buf.len() > MAX_HEADER {
-                    self.buf.clear();
+        const MAX_HEADER: usize = 64 * 1024;
+        const SEP: &[u8] = b"\r\n\r\n";
+        let mut cursor = 0;
+        // Skip invalid blocks iteratively and compact once, even if the peer
+        // sent thousands of empty headers together.
+        loop {
+            let data = &self.buf[cursor..];
+            let Some(end) = data.windows(SEP.len()).position(|w| w == SEP) else {
+                if data.len() > MAX_HEADER {
+                    self.buf = Vec::new();
+                } else {
+                    self.buf.drain(..cursor);
                 }
                 return None;
+            };
+            if end > MAX_HEADER {
+                self.buf = Vec::new();
+                return None;
             }
-        };
-        let headers = String::from_utf8_lossy(&self.buf[..header_end]);
-
-        let content_length = match headers.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            if key.trim().eq_ignore_ascii_case("Content-Length") {
-                value.trim().parse::<usize>().ok()
-            } else {
-                None
+            let start = cursor + end + SEP.len();
+            let length = String::from_utf8_lossy(&data[..end])
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    if key.trim().eq_ignore_ascii_case("Content-Length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+            let Some(length) = length else {
+                cursor = start;
+                continue;
+            };
+            if length > MAX_CONTENT_LENGTH {
+                self.buf = Vec::new();
+                return None;
             }
-        }) {
-            Some(len) => len,
-            None => {
-                // A complete header block with no parseable Content-Length is a
-                // desync. Drop it (and the separator) and resync on the
-                // remainder instead of returning None forever and wedging the
-                // buffer — a valid frame may follow. Each step strictly shrinks
-                // the buffer, so this terminates.
-                self.buf.drain(..header_end + sep.len());
-                return self.next_message();
+            let body_end = start + length;
+            if self.buf.len() < body_end {
+                self.buf.drain(..cursor);
+                return None;
             }
-        };
-
-        if content_length > MAX_CONTENT_LENGTH {
-            // Desynced or malicious header — discard the buffer instead of
-            // growing it without bound while waiting for bytes that won't come.
-            self.buf.clear();
-            return None;
+            // The reader delivers 4 KiB chunks. For a large complete frame
+            // transfer its allocation to the event and keep just the small
+            // suffix. Avoid allocating another multi-MiB copy of the body.
+            if length > MAX_HEADER && self.buf.len() - body_end < MAX_HEADER {
+                let tail = self.buf.split_off(body_end);
+                let mut bytes = std::mem::replace(&mut self.buf, tail);
+                bytes.drain(..start);
+                return Some(
+                    String::from_utf8(bytes)
+                        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+                );
+            }
+            let body = String::from_utf8_lossy(&self.buf[start..body_end]).into_owned();
+            self.buf.drain(..body_end);
+            if self.buf.capacity() > MAX_HEADER && self.buf.len() < MAX_HEADER {
+                self.buf.shrink_to_fit();
+            }
+            return Some(body);
         }
-
-        let body_start = header_end + sep.len();
-        let body_end = body_start + content_length;
-        if self.buf.len() < body_end {
-            return None;
-        }
-
-        let body = String::from_utf8_lossy(&self.buf[body_start..body_end]).into_owned();
-        self.buf.drain(..body_end);
-        Some(body)
     }
 }
 
@@ -154,7 +217,7 @@ struct LspSession {
     // message — the UI thread on macOS — and Lyceum syncs whole documents, so a
     // single didChange on a large file can exceed the 64 KiB pipe buffer: any
     // server that paused reading would freeze the window mid-keystroke.
-    input: std::sync::mpsc::SyncSender<Vec<u8>>,
+    input: LspInput,
     output_flow: Arc<crate::output_flow::OutputFlow>,
     child: crate::julia::OwnedRun,
     gen: u64,
@@ -453,7 +516,7 @@ pub fn lsp_send(
     // Never wait for capacity on the macOS UI thread. The frontend receives a
     // rejection and can recover the session instead of the whole window hanging
     // behind a language server that stopped reading.
-    enqueue_lsp_input(&input, encode_message(&message))
+    enqueue_lsp_input(&input, message)
 }
 
 /// Acknowledge one server-to-client message after the JSON-RPC callback accepts
@@ -516,14 +579,52 @@ mod tests {
 
     #[test]
     fn lsp_input_queue_is_strictly_bounded() {
-        let (sender, _receiver) = lsp_input_channel();
+        let (sender, receiver) = lsp_input_channel();
         for _ in 0..INPUT_QUEUE_CAPACITY {
-            sender.try_send(b"x".to_vec()).expect("queue capacity");
+            enqueue_lsp_input(&sender, "x".into()).unwrap();
         }
-        assert!(matches!(
-            sender.try_send(b"x".to_vec()),
-            Err(std::sync::mpsc::TrySendError::Full(_))
-        ));
+        assert_eq!(
+            enqueue_lsp_input(&sender, "x".into()).unwrap_err(),
+            "lsp server input queue full"
+        );
+        drop(receiver);
+        assert_eq!(
+            enqueue_lsp_input(&sender, "x".into()).unwrap_err(),
+            "lsp server input closed"
+        );
+        assert_eq!(sender.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn lsp_queue_accounts_for_large_bodies_until_the_writer_finishes() {
+        let (sender, receiver) = lsp_input_channel();
+        let mut message = String::with_capacity(INPUT_BYTE_BUDGET + 1);
+        message.push('α');
+        let ptr = message.as_ptr();
+        enqueue_lsp_input(&sender, message).unwrap();
+        let received = receiver.recv().unwrap();
+        assert_eq!(ptr, received.body.as_ptr());
+        assert_eq!(
+            enqueue_lsp_input(&sender, "x".into()).unwrap_err(),
+            "lsp server input queue full"
+        );
+        drop(received);
+        enqueue_lsp_input(&sender, "x".into()).unwrap();
+    }
+
+    #[test]
+    fn decoder_skips_many_bad_headers_and_releases_large_buffers() {
+        let mut decoder = LspDecoder::default();
+        decoder.push(&b"\r\n\r\n".repeat(32_768));
+        let body = "α".repeat(65_536);
+        decoder.push(&encode_message(&body));
+        decoder.push(&encode_message("next"));
+        let allocation = decoder.buf.as_ptr();
+        let decoded = decoder.next_message().unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(decoded.as_ptr(), allocation);
+        assert!(decoder.buf.capacity() < 65536);
+        assert_eq!(decoder.next_message().as_deref(), Some("next"));
     }
 
     #[test]
@@ -551,7 +652,7 @@ mod tests {
         spawn_lsp_writer(Box::new(sink), receiver).expect("writer thread");
 
         for body in ["one", "two", "three"] {
-            sender.send(encode_message(body)).expect("queued");
+            enqueue_lsp_input(&sender, body.to_string()).expect("queued");
         }
         drop(sender);
 
@@ -582,11 +683,11 @@ mod tests {
         // blocked on a full stdin pipe.
         let (sender, _receiver) = lsp_input_channel();
         for _ in 0..INPUT_QUEUE_CAPACITY {
-            enqueue_lsp_input(&sender, encode_message("didChange")).expect("queue capacity");
+            enqueue_lsp_input(&sender, "didChange".into()).expect("queue capacity");
         }
         let started = std::time::Instant::now();
-        let error = enqueue_lsp_input(&sender, encode_message("didChange"))
-            .expect_err("full queue must reject");
+        let error =
+            enqueue_lsp_input(&sender, "didChange".into()).expect_err("full queue must reject");
         let elapsed = started.elapsed();
 
         assert!(

@@ -74,6 +74,12 @@ function pdfjsAssetsPlugin(): Plugin {
 export default defineConfig(async () => ({
   plugins: [react(), pdfjsAssetsPlugin()],
 
+  // Monaco also ships a vendored sanitizer. Resolve its internal import
+  // to the same audited DOMPurify release used by the dependency tree.
+  resolve: {
+    alias: [{ find: /^\.\/dompurify\/dompurify\.js$/, replacement: "dompurify" }],
+  },
+
   // Heavy editors (Monaco/PDF.js/xterm/markdown-it) are intentionally split into
   // lazy chunks; the main bundle stays small. Raise the warning limit so those
   // expected large *lazy* chunks don't produce noise. (M12 performance pass.)

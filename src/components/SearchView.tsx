@@ -21,6 +21,11 @@ export function SearchView() {
   const seqRef = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const list = useRef<HTMLUListElement>(null);
+
+  useEffect(() => {
+    list.current?.children[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, results]);
 
   useEffect(() => {
     if (timer.current) clearTimeout(timer.current);
@@ -104,7 +109,7 @@ export function SearchView() {
       <div className="search-status" role={error ? "alert" : undefined}>
         {status}
       </div>
-      <ul className="search-results" role="listbox" aria-label="Search results">
+      <ul ref={list} className="search-results" role="listbox" aria-label="Search results">
         {results.map((m, i) => (
           <li
             key={`${m.path}:${m.line}:${m.column}:${i}`}
@@ -113,7 +118,7 @@ export function SearchView() {
             role="option"
             aria-selected={i === activeIndex}
             tabIndex={0}
-            onMouseEnter={() => setActiveIndex(i)}
+            onMouseMove={() => setActiveIndex(i)}
             onClick={() => openResult(m)}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {

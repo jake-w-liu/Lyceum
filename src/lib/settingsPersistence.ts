@@ -277,14 +277,16 @@ async function doSaveLayout(): Promise<void> {
   }
 }
 
+let workspaceSaveTail: Promise<void> | null = null;
+
 async function saveLastWorkspace(path: string | null): Promise<void> {
   try {
     await writeFile(
       await configPath(WORKSPACE_FILE),
       JSON.stringify({ rootPath: path }),
     );
-  } catch {
-    // best-effort
+  } catch (error) {
+    logPersistenceError("Failed to save workspace", error);
   }
 }
 
@@ -340,8 +342,7 @@ export async function openLaunchDir(): Promise<void> {
  */
 let workspaceInitialization: Promise<void> | null = null;
 
-async function doInitializeWorkspace(): Promise<void> {
-  const expectedSeq = useWorkspaceStore.getState().rootChangeSeq;
+async function doInitializeWorkspace(expectedSeq: number): Promise<void> {
   const launchDir = await launchDirPath();
   let state = useWorkspaceStore.getState();
   if (state.rootChangeSeq !== expectedSeq) return;
@@ -356,11 +357,13 @@ async function doInitializeWorkspace(): Promise<void> {
   }
 }
 
-export function initializeWorkspace(): Promise<void> {
+export function initializeWorkspace(
+  expectedSeq = useWorkspaceStore.getState().rootChangeSeq,
+): Promise<void> {
   // React StrictMode mounts effects twice in development. Share one startup
   // operation so concurrent mounts cannot race a consumed launch directory
   // against persisted-workspace restore.
-  workspaceInitialization ??= doInitializeWorkspace();
+  workspaceInitialization ??= doInitializeWorkspace(expectedSeq);
   return workspaceInitialization;
 }
 
@@ -376,6 +379,7 @@ export function resetSettingsPersistenceForTests(): void {
   layoutSaveTimer = null;
   settingsSaveTail = null;
   layoutSaveTail = null;
+  workspaceSaveTail = null;
   for (const unsubscribe of persistenceUnsubscribes) unsubscribe();
   persistenceUnsubscribes = [];
   persistenceInitialized = false;
@@ -403,6 +407,7 @@ export async function flushSettingsPersistence(): Promise<void> {
   await Promise.all([
     settingsSaveTail ?? Promise.resolve(),
     layoutSaveTail ?? Promise.resolve(),
+    workspaceSaveTail ?? Promise.resolve(),
   ]);
 }
 
@@ -454,14 +459,28 @@ export function initSettingsPersistence(): void {
     }
   }));
   // Persist the opened folder for restore-on-startup.
+  const persistRoot = (root: string | null) => {
+    // Include asynchronous config-path resolution in the ordering and the
+    // native close flush, just like writes of settings and layout.
+    const next = workspaceSaveTail
+      ? workspaceSaveTail.then(() => saveLastWorkspace(root))
+      : saveLastWorkspace(root);
+    workspaceSaveTail = next;
+    void next.finally(() => {
+      if (workspaceSaveTail === next) workspaceSaveTail = null;
+    });
+  };
+  // An explicit open or close can precede subscription during settings I/O.
+  const workspace = useWorkspaceStore.getState();
+  if (workspace.rootChangeSeq > 0) persistRoot(workspace.rootPath);
   persistenceUnsubscribes.push(useWorkspaceStore.subscribe((s, prev) => {
-    if (s.rootPath !== prev.rootPath) void saveLastWorkspace(s.rootPath);
+    if (s.rootPath !== prev.rootPath) persistRoot(s.rootPath);
   }));
   // Flush a pending debounced save when the window is closing, so a settings
   // change made within the debounce window isn't lost on quit.
   if (typeof window !== "undefined") {
-    window.addEventListener("beforeunload", () => {
-      void flushSettingsPersistence();
-    });
+    const flush = () => void flushSettingsPersistence();
+    window.addEventListener("beforeunload", flush);
+    persistenceUnsubscribes.push(() => window.removeEventListener("beforeunload", flush));
   }
 }

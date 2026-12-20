@@ -37,6 +37,7 @@ import {
 } from "../state/workspaceStore";
 
 const doc = (path: string, language = "julia"): EditorDoc => ({
+  instanceId: 1,
   path,
   name: path.split("/").pop() ?? path,
   content: "println(1)",
@@ -113,6 +114,17 @@ describe("runActiveCode", () => {
       useOutputStore.getState().lines.some((l) => l.includes("No built-in run profile")),
     ).toBe(true);
     expect(useLayoutStore.getState().activeBottomTab).toBe("output");
+  });
+
+  it("enqueues the save before listener setup and cancels a stale workspace run", async () => {
+    useWorkspaceStore.getState().openWorkspace("/w");
+    useEditorStore.getState().openDoc({ path: "/w/a.jl", content: "old", language: "julia" });
+    const run = runActiveCode();
+    expect(writeFileMock).toHaveBeenCalledWith("/w/a.jl", "old");
+    useWorkspaceStore.getState().openWorkspace("/other");
+    await run;
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(useOutputStore.getState().running).toBe(false);
   });
 
   it("saves and runs the whole Julia file when there is no selection", async () => {

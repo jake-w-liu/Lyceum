@@ -28,3 +28,8 @@ describe("languageForPath", () => {
     expect(languageForPath("Makefile")).toBe("plaintext");
   });
 });
+
+it("ignores inherited properties when resolving extensions", () => {
+  expect(languageForPath("a.constructor")).toBe("plaintext");
+  expect(languageForPath("a.__proto__")).toBe("plaintext");
+});
