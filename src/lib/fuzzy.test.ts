@@ -56,3 +56,18 @@ describe("fuzzyScore", () => {
     expect(fuzzyScore("ac", "abc")).toBe(7);
   });
 });
+
+describe("bounded fuzzy results", () => {
+  it("retains the strongest matches in stable order across the cutoff", () => {
+    const names = ["x_axb", "a-b", "a b", "zab", "other", "ab", "AB", "ab.d", "z"];
+    const key = (name: string) => name;
+    expect(fuzzyFilter(names, "a", key, -1)).toEqual([]);
+    expect(fuzzyFilter(names, "a", key, 1.5)).toEqual(["a-b"]);
+    for (const query of ["", "  ", "aB", "b", "z", "unmatched"]) {
+      const ranked = fuzzyFilter(names, query, key);
+      for (let limit = 0; limit <= names.length + 1; limit++) {
+        expect(fuzzyFilter(names, query, key, limit)).toEqual(ranked.slice(0, limit));
+      }
+    }
+  });
+});

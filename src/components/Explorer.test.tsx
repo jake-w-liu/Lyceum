@@ -287,6 +287,62 @@ describe("Explorer", () => {
     );
   });
 
+  it("colors nested .git folders and worktree files by their nearest real repository", async () => {
+    const roots = [ROOT, "/ws/a", "/ws/a/deeper", "/ws/b"];
+    useWorkspaceStore.getState().openWorkspace(ROOT);
+    vi.mocked(gitStatus).mockResolvedValue({
+      isRepo: true,
+      rootRepo: ROOT,
+      repoRoots: roots.slice().reverse(),
+      files: { "/ws/a/deeper/main.ts": "modified", "/ws/a/build": "ignored" },
+      fileRepos: {
+        "/ws/a/deeper/main.ts": "/ws/a/deeper",
+        "/ws/a/build": "/ws/a",
+      },
+    });
+    vi.mocked(readDirectory).mockImplementation(async (path) => [
+      path === "/ws/b" ? file(".git", path) : dir(".git", path),
+      file("main.ts", path),
+      ...(path === ROOT ? [dir("a"), dir("b")] : []),
+      ...(path === "/ws/a" ? [dir("deeper", path), dir("build", path)] : []),
+    ]);
+    await useGitStore.getState().refresh();
+    const { container } = render(
+      <Explorer rootPath={ROOT} onOpenFile={() => {}} />,
+    );
+    for (const name of ["a", "deeper", "b"])
+      await userEvent.click(await screen.findByText(name));
+    const row = (path: string) =>
+      container.querySelector<HTMLElement>(`[data-row-path="${path}"]`)!;
+    await waitFor(() => expect(row("/ws/b/.git")).toBeInTheDocument());
+    expect(row("/ws/.git")).not.toHaveAttribute("data-repo-color");
+    const colors = roots.slice(1).map((root) => {
+      const color = row(root).dataset.repoColor;
+      expect(color).toBeTruthy();
+      expect(row(root + "/.git").dataset.repoColor).toBe(color);
+      expect(row(root + "/.git").querySelector(".tree-label")).toHaveClass(
+        "git-metadata",
+      );
+      expect(row(root + "/main.ts").dataset.repoColor).toBe(color);
+      return color;
+    });
+    expect(new Set(colors).size).toBe(3);
+    expect(
+      row("/ws/a/deeper/main.ts").querySelector(".git-badge"),
+    ).toHaveTextContent("m");
+    expect(row("/ws/a/build")).toHaveClass("git-ignored");
+    act(() => useGitStore.setState({ repoRoots: roots }));
+    expect(roots.slice(1).map((root) => row(root).dataset.repoColor)).toEqual(
+      colors,
+    );
+    act(() => useGitStore.getState().clear());
+    expect(
+      container.querySelector(
+        "[data-repo-color], .git-repo-marker, .git-metadata",
+      ),
+    ).toBeNull();
+  });
+
   it("renders ignored git entries as muted rows without badges", async () => {
     useWorkspaceStore.getState().openWorkspace(ROOT);
     vi.mocked(gitStatus).mockResolvedValue({
@@ -1203,64 +1259,74 @@ describe("Explorer", () => {
     }
   });
 
-  it("re-approves a dirty destination edited while a later discard prompt is open", async () => {
-    const conflicts = ["/ws/src/one.txt", "/ws/src/two.txt"];
-    vi.mocked(copyPaths)
-      .mockRejectedValueOnce(
-        `destination conflict: already exists: ${JSON.stringify(conflicts)}`,
-      )
-      .mockResolvedValueOnce(
-        conflicts.map((path, index) => ({
-          from: `/tmp/${index === 0 ? "one" : "two"}.txt`,
-          to: path,
-          isDir: false,
-          replaced: true,
-          replacedPath: path,
-        })),
-      );
-    for (const path of conflicts) {
-      useEditorStore.getState().openDoc({
-        path,
-        content: "saved",
-        language: "plaintext",
-      });
-      useEditorStore.getState().updateContent(path, "dirty");
-    }
-    let askCount = 0;
-    vi.mocked(ask).mockImplementation(async () => {
-      askCount += 1;
-      // Replace is call 1, first discard is call 2, second discard is call 3.
-      // Editing the first doc here invalidates its earlier approval.
-      if (askCount === 3) {
-        useEditorStore.getState().updateContent(conflicts[0], "dirty again");
+  it.each(["edited", "reopened"])(
+    "re-approves a dirty destination %s while a later discard prompt is open",
+    async (change) => {
+      const conflicts = ["/ws/src/one.txt", "/ws/src/two.txt"];
+      vi.mocked(copyPaths)
+        .mockRejectedValueOnce(
+          `destination conflict: already exists: ${JSON.stringify(conflicts)}`,
+        )
+        .mockResolvedValueOnce(
+          conflicts.map((path, index) => ({
+            from: `/tmp/${index === 0 ? "one" : "two"}.txt`,
+            to: path,
+            isDir: false,
+            replaced: true,
+            replacedPath: path,
+          })),
+        );
+      for (const path of conflicts) {
+        useEditorStore.getState().openDoc({
+          path,
+          content: "saved",
+          language: "plaintext",
+        });
+        useEditorStore.getState().updateContent(path, "dirty");
       }
-      return true;
-    });
-    render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
-    await screen.findByText("src");
-    await waitFor(() => expect(webviewMocks.onDragDropEvent).toHaveBeenCalled());
-    const hitTest = mockElementFromPoint(
-      screen.getByText("src").closest(".tree-row")!,
-    );
-
-    try {
-      const calls = webviewMocks.onDragDropEvent.mock
-        .calls as unknown as Array<[NativeDropHandler]>;
-      calls[0][0]({
-        payload: {
-          type: "drop",
-          paths: ["/tmp/one.txt", "/tmp/two.txt"],
-          position: { x: 10, y: 10 },
-        },
+      let askCount = 0;
+      vi.mocked(ask).mockImplementation(async () => {
+        askCount += 1;
+        // Replace is call 1, first discard is call 2, second discard is call 3.
+        // Editing the first doc here invalidates its earlier approval.
+        if (askCount === 3) {
+          const editor = useEditorStore.getState();
+          if (change === "reopened") {
+            editor.closeDoc(conflicts[0]);
+            editor.openDoc({ path: conflicts[0], content: "saved", language: "plaintext" });
+            editor.updateContent(conflicts[0], "dirty");
+          } else {
+            editor.updateContent(conflicts[0], "dirty again");
+          }
+        }
+        return true;
       });
+      render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
+      await screen.findByText("src");
+      await waitFor(() => expect(webviewMocks.onDragDropEvent).toHaveBeenCalled());
+      const hitTest = mockElementFromPoint(
+        screen.getByText("src").closest(".tree-row")!,
+      );
 
-      await waitFor(() => expect(copyPaths).toHaveBeenCalledTimes(2));
-      expect(ask).toHaveBeenCalledTimes(4);
-      expect(useEditorStore.getState().docs).toHaveLength(0);
-    } finally {
-      hitTest.restore();
-    }
-  });
+      try {
+        const calls = webviewMocks.onDragDropEvent.mock
+          .calls as unknown as Array<[NativeDropHandler]>;
+        calls[0][0]({
+          payload: {
+            type: "drop",
+            paths: ["/tmp/one.txt", "/tmp/two.txt"],
+            position: { x: 10, y: 10 },
+          },
+        });
+
+        await waitFor(() => expect(copyPaths).toHaveBeenCalledTimes(2));
+        expect(ask).toHaveBeenCalledTimes(4);
+        expect(useEditorStore.getState().docs).toHaveLength(0);
+      } finally {
+        hitTest.restore();
+      }
+    },
+  );
 
   it("moves on root drop even when drag state was cleared before drop", async () => {
     vi.mocked(readDirectory).mockImplementation(async (p: string) => {

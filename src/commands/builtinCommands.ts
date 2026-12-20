@@ -13,11 +13,12 @@ import {
   saveActiveDoc,
   saveAllDocs,
 } from "../hooks/useEditorKeybindings";
-import { hasDirtyWorkspaceDocs } from "../hooks/useWorkspaceLifecycle";
 import { THEME_LABELS, THEME_ORDER, useThemeStore } from "../state/themeStore";
 import { useTerminalStore } from "../state/terminalStore";
 import {
   askDiscard,
+  dirtyDocuments,
+  hasUnreviewedEdits,
   flushPendingEdits,
   getActiveDoc,
   useEditorStore,
@@ -106,14 +107,15 @@ export function registerBuiltinCommands(): void {
     title: "Quit Lyceum",
     category: "Window",
     run: async () => {
+      const reviewed = dirtyDocuments();
       if (
-        hasDirtyWorkspaceDocs() &&
+        reviewed.size &&
         !(await askDiscard("Discard unsaved changes and quit?"))
       ) {
         return;
       }
       await flushSettingsPersistence();
-      await quitApp();
+      if (!hasUnreviewedEdits(reviewed)) await quitApp();
     },
   });
   commandRegistry.register({

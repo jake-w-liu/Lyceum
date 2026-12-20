@@ -71,7 +71,7 @@ export function QuickOpen() {
   const results = useMemo(
     () =>
       activeModal === "quickOpen"
-        ? fuzzyFilter(files, query, (p) => p).slice(0, MAX_RESULTS)
+        ? fuzzyFilter(files, query, (p) => p, MAX_RESULTS)
         : [],
     [activeModal, files, query],
   );

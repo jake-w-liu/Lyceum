@@ -16,10 +16,11 @@ export function fuzzyMatch(query: string, target: string): boolean {
 }
 
 export function fuzzyScore(query: string, target: string): number {
-  if (query.length === 0) {
-    return 1;
-  }
-  const q = query.toLowerCase();
+  return scoreLoweredQuery(query.toLowerCase(), target);
+}
+
+function scoreLoweredQuery(q: string, target: string): number {
+  if (q.length === 0) return 1;
   const t = target.toLowerCase();
   let qi = 0;
   let score = 0;
@@ -48,13 +49,42 @@ export function fuzzyFilter<T>(
   items: T[],
   query: string,
   key: (item: T) => string,
+  limit?: number,
 ): T[] {
-  if (query.trim().length === 0) {
-    return items;
+  if (limit !== undefined) {
+    limit = Math.trunc(limit);
+    if (!(limit > 0)) return [];
   }
-  return items
-    .map((item, index) => ({ item, index, score: fuzzyScore(query, key(item)) }))
-    .filter((entry) => entry.score > 0)
-    .sort((a, b) => (b.score === a.score ? a.index - b.index : b.score - a.score))
-    .map((entry) => entry.item);
+  if (query.trim().length === 0) {
+    return limit === undefined ? items : items.slice(0, limit);
+  }
+
+  const q = query.toLowerCase();
+  if (limit === undefined || limit >= items.length) {
+    const ranked: { item: T; score: number }[] = [];
+    for (const item of items) {
+      const score = scoreLoweredQuery(q, key(item));
+      if (score) ranked.push({ item, score });
+    }
+    return ranked.sort((a, b) => b.score - a.score).map((match) => match.item);
+  }
+
+  // Quick Open only displays a small prefix. Keep that many scores and
+  // items, skipping ties at the cutoff to preserve the original file order.
+  const scores: number[] = [];
+  const matches: T[] = [];
+  for (const item of items) {
+    const score = scoreLoweredQuery(q, key(item));
+    if (!score || (scores.length === limit && score <= scores[limit - 1]))
+      continue;
+    let i = Math.min(scores.length, limit - 1);
+    while (i > 0 && score > scores[i - 1]) {
+      scores[i] = scores[i - 1];
+      matches[i] = matches[i - 1];
+      i--;
+    }
+    scores[i] = score;
+    matches[i] = item;
+  }
+  return matches;
 }

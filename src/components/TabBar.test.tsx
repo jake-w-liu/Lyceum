@@ -50,79 +50,27 @@ describe("TabBar", () => {
     );
   });
 
-  it("distinguishes clean parent, nested, sibling and deeper repositories even with identical names", () => {
-    const roots = ["/w", "/w/lib", "/w/lib/deeper", "/w/lib2"];
-    for (const root of roots) {
-      get().openDoc({
-        path: root + "/src/main.ts",
-        content: "",
-        language: "typescript",
-      });
-    }
+  it("keeps Git colors and status in Explorer while tabs show paths and edits", () => {
+    const path = "/w/pkg/main.ts";
+    get().openDoc({ path, content: "base", language: "typescript" });
+    get().updateContent(path, "changed");
     const { container } = render(<TabBar />);
     act(() =>
       useGitStore.setState({
         isRepo: true,
         rootRepo: "/w",
-        repoRoots: [...roots].reverse(),
+        repoRoots: ["/w", "/w/pkg"],
+        files: { [path]: "modified" },
       }),
     );
-    const [parent, ...nested] = screen.getAllByRole("tab", { name: "main.ts" });
-    expect(parent.querySelector(".git-repo-marker")).toBeNull();
-    const colors = nested.map((tab, i) => {
-      expect(tab).toHaveAttribute(
-        "aria-description",
-        expect.stringContaining(roots[i + 1]),
-      );
-      expect(tab.querySelector(".git-repo-marker")).not.toBeNull();
-      return tab.dataset.repoColor;
-    });
-    expect(new Set(colors).size).toBe(nested.length);
-    expect(colors).not.toContain(undefined);
-    act(() => useGitStore.setState({ repoRoots: roots }));
-    expect(nested.map((tab) => tab.dataset.repoColor)).toEqual(colors);
-    act(() => useGitStore.getState().clear());
-    expect(container.querySelector(".git-repo-marker")).toBeNull();
-  });
-
-  it("shows Git state independently of unsaved edits and active selection", () => {
-    const paths = ["/w/main.ts", "/w/pkg/main.ts", "/w/pkg/out/file.pdf"];
-    for (const path of paths) {
-      get().openDoc({ path, content: "base", language: "typescript" });
-    }
-    get().updateContent(paths[1], "changed");
-    get().setActive(paths[1]);
-    useGitStore.setState({
-      isRepo: true,
-      rootRepo: "/w",
-      repoRoots: ["/w", "/w/pkg"],
-      files: {
-        [paths[0]]: "modified",
-        [paths[1]]: "modified",
-        "/w/pkg/out": "ignored",
-      },
-      fileScopes: {
-        [paths[0]]: "workspace",
-        [paths[1]]: "nested",
-        "/w/pkg/out": "nested",
-      },
-    });
-    render(<TabBar />);
-    const [parent, nested, ignored] = screen.getAllByRole("tab");
-    expect(parent.querySelector(".git-badge")).toHaveTextContent("M");
-    expect(nested.querySelector(".git-badge")).toHaveTextContent("m");
-    expect(nested.querySelector(".tab-name")).toHaveClass(
-      "git-scope-nested",
-      "git-modified",
-    );
-    expect(nested.querySelector(".tab-dirty")).toBeInTheDocument();
-    expect(nested).toHaveAttribute("aria-selected", "true");
-    expect(ignored.querySelector(".tab-name")).toHaveClass("git-ignored");
-    expect(ignored.querySelector(".git-badge")).toBeNull();
-    act(() => useGitStore.setState({ files: {}, fileScopes: {} }));
-    expect(nested.querySelector(".git-badge")).toBeNull();
-    expect(nested.querySelector(".git-repo-marker")).toBeInTheDocument();
-    expect(nested.querySelector(".tab-dirty")).toBeInTheDocument();
+    const tab = screen.getByRole("tab", { name: "main.ts" });
+    expect(tab).toHaveAttribute("title", path);
+    expect(tab.querySelector(".tab-dirty")).toBeInTheDocument();
+    expect(
+      container.querySelector(
+        ".git-badge, .git-repo-marker, [data-repo-color]",
+      ),
+    ).toBeNull();
   });
 
   it("activates a tab when its label is clicked", async () => {
@@ -299,28 +247,108 @@ describe("TabBar", () => {
     expect(tabList).not.toContainElement(action);
   });
 
-  it("scrolls overflowing tabs horizontally on touchpad wheel", () => {
-    for (let i = 0; i < 20; i++) {
-      get().openDoc({
-        path: `/w/file-${i}.ts`,
-        content: "",
-        language: "typescript",
+  function overflowingTabs() {
+    seed();
+    const view = render(<TabBar />);
+    const list = screen.getByRole("tablist");
+    Object.defineProperties(list, {
+      clientWidth: { configurable: true, value: 200 },
+      scrollWidth: { configurable: true, value: 1000 },
+    });
+    return { ...view, list };
+  }
+
+  it("leaves horizontal gestures native and translates only vertical wheel input", () => {
+    const { list, unmount } = overflowingTabs();
+    // jsdom has no native scrolling. A second scroll here would double the gesture.
+    expect(fireEvent.wheel(list, { deltaX: 90, deltaY: 10 })).toBe(true);
+    expect(list.scrollLeft).toBe(0);
+    expect(fireEvent.wheel(list, { deltaY: 80, deltaX: 5 })).toBe(false);
+    expect(list.scrollLeft).toBe(80);
+    fireEvent.wheel(list, { deltaY: -2, deltaMode: 1 });
+    fireEvent.wheel(list, { deltaY: 1, deltaMode: 2 });
+    expect(list.scrollLeft).toBe(248);
+    fireEvent.wheel(list, { deltaY: 10, ctrlKey: true });
+    expect(list.scrollLeft).toBe(248);
+    unmount();
+    expect(fireEvent.wheel(list, { deltaY: 70 })).toBe(true);
+    expect(list.scrollLeft).toBe(248);
+  });
+
+  it("keeps scrolling if the thumb appears under the pointer", () => {
+    const { list, container } = overflowingTabs();
+    list.scrollLeft = 80;
+    fireEvent.scroll(list);
+    const thumb = container.querySelector(".tab-scroll-thumb")!;
+    fireEvent.wheel(thumb, { deltaX: 40 });
+    fireEvent.wheel(thumb, { deltaY: 25 });
+    expect(list.scrollLeft).toBe(145);
+  });
+
+  it("hides the thumb after the last scroll even while hovered, and releases its timer", () => {
+    vi.useFakeTimers();
+    try {
+      const { list, container, unmount } = overflowingTabs();
+      const thumb = container.querySelector(".tab-scroll-thumb")!;
+      expect(thumb).not.toHaveAttribute("data-scrolling");
+      list.scrollLeft = 400;
+      fireEvent.scroll(list);
+      expect(thumb).toHaveAttribute("data-scrolling");
+      expect(thumb).toHaveStyle({
+        width: "40px",
+        transform: "translateX(80px)",
       });
+      fireEvent.mouseEnter(thumb);
+      vi.advanceTimersByTime(300);
+      list.scrollLeft = 800;
+      fireEvent.scroll(list);
+      vi.advanceTimersByTime(300);
+      expect(thumb).toHaveAttribute("data-scrolling");
+      expect(thumb).toHaveStyle({ transform: "translateX(160px)" });
+      vi.advanceTimersByTime(700);
+      expect(thumb).not.toHaveAttribute("data-scrolling");
+      const timers = vi.getTimerCount();
+      fireEvent.scroll(list);
+      expect(vi.getTimerCount()).toBe(timers + 1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(timers);
+    } finally {
+      vi.useRealTimers();
     }
-    const { container } = render(<TabBar />);
-    const tabList = container.querySelector(".tab-list") as HTMLDivElement;
-    Object.defineProperty(tabList, "clientWidth", {
-      configurable: true,
-      value: 200,
-    });
-    Object.defineProperty(tabList, "scrollWidth", {
-      configurable: true,
-      value: 1000,
-    });
+  });
 
-    fireEvent.wheel(tabList, { deltaY: 80 });
-
-    expect(tabList.scrollLeft).toBe(80);
+  it("keeps the active tab in view after resize and hides the thumb when tabs fit", () => {
+    let resized!: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resized = callback;
+        }
+        observe() {}
+        disconnect = disconnect;
+      },
+    );
+    try {
+      const { list, container, unmount } = overflowingTabs();
+      const active = container.querySelector(".tab.active")!;
+      active.scrollIntoView = vi.fn();
+      fireEvent.scroll(list);
+      Object.defineProperty(list, "clientWidth", { value: 1100 });
+      resized();
+      expect(active.scrollIntoView).toHaveBeenCalledWith({
+        inline: "nearest",
+        block: "nearest",
+      });
+      expect(container.querySelector(".tab-scroll-thumb")).not.toHaveAttribute(
+        "data-scrolling",
+      );
+      unmount();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("hides the Preview action for non-previewable files", () => {

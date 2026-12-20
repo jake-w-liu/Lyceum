@@ -312,6 +312,19 @@ describe("builtinCommands", () => {
       expect(invokeMock).toHaveBeenCalledWith("quit_app");
     });
 
+    it("does not quit over an edit that arrived after the discard prompt", async () => {
+      const editor = useEditorStore.getState();
+      editor.openDoc({ path: "/a", content: "", language: "plaintext" });
+      editor.updateContent("/a", "dirty");
+      askMock.mockResolvedValue(true);
+      persistenceMock.flushSettingsPersistence.mockImplementationOnce(async () => {
+        editor.updateContent("/a", "unreviewed");
+      });
+      await commandRegistry.execute("quit");
+      expect(askMock).toHaveBeenCalledOnce();
+      expect(invokeMock).not.toHaveBeenCalledWith("quit_app");
+    });
+
     it("asks before quitting with dirty docs and aborts when declined", async () => {
       useEditorStore.getState().openDoc({
         path: "/w/a.ts",

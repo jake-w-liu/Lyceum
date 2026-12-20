@@ -327,3 +327,27 @@ describe("createOutputBatcher", () => {
     expect(Array.from(concat(writes))).toEqual([1, 2]);
   });
 });
+
+it("delivers every acknowledgement in order during a sustained backlog", () => {
+  const scheduler = fakeScheduler();
+  const parsed: number[] = [];
+  const writes: number[] = [];
+  const batcher = createOutputBatcher({
+    ...scheduler,
+    maxFlushBytes: 2,
+    write: (data, done) => {
+      writes.push(...data);
+      done();
+    },
+  });
+  for (let i = 0; i < 600; i++) {
+    batcher.push(Uint8Array.of(i), () => parsed.push(i));
+    if (i >= 7 && i % 2 === 1) scheduler.runFrame();
+  }
+  expect(parsed).toHaveLength(594);
+  batcher.flushNow();
+  expect(parsed).toEqual(Array.from({ length: 600 }, (_, i) => i));
+  expect(writes).toEqual(parsed.map((i) => i % 256));
+  expect(scheduler.pending()).toBe(0);
+  expect(scheduler.pendingTimers()).toBe(0);
+});

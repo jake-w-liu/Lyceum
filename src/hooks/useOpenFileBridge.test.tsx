@@ -116,6 +116,23 @@ describe("useOpenFileBridge", () => {
     expect(useEditorStore.getState().docs).toHaveLength(1);
   });
 
+  it("keeps a new request made in the same turn as an older read completes", async () => {
+    let resolveFirst!: (content: string) => void;
+    vi.mocked(readFile).mockReturnValueOnce(new Promise<string>((resolve) => {
+      resolveFirst = resolve;
+    }));
+    render(<Harness />);
+    act(() => useWorkspaceStore.getState().requestOpenFile("/w/first.ts", { line: 7 }));
+    await act(async () => {
+      useWorkspaceStore.getState().requestOpenFile("/w/new.ts", { line: 12 });
+      resolveFirst("old");
+      await Promise.resolve();
+    });
+    expect(useEditorStore.getState().activePath).toBe("/w/new.ts");
+    expect(useEditorStore.getState().pendingReveal).toMatchObject({ path: "/w/new.ts", line: 12 });
+    expect(useEditorStore.getState().docs).toHaveLength(2);
+  });
+
   it("still opens a read that was superseded mid-flight, without stealing focus", async () => {
     let resolveFirst!: (content: string) => void;
     vi.mocked(readFile)

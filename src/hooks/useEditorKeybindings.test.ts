@@ -180,6 +180,17 @@ describe("focusAdjacentTab", () => {
 });
 
 describe("closeActiveTab", () => {
+  it("cannot close a replacement tab reopened at the same path during a close", async () => {
+    const input = { path: "/a", content: "", language: "plaintext" };
+    get().openDoc(input);
+    const closing = closeActiveTab();
+    get().closeDoc(input.path);
+    get().openDoc(input);
+    get().updateContent(input.path, "new text");
+    await closing;
+    expect(get().docs[0]?.content).toBe("new text");
+  });
+
   it("closes the active tab", async () => {
     get().openDoc({ path: "/a", content: "", language: "plaintext" });
     await closeActiveTab();

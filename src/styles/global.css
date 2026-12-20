@@ -216,24 +216,24 @@ kbd {
 
 /* Git decorations (VS Code-style): tint the filename and show a status badge.
  * Color the name itself so the active or selected state keeps its decoration. */
-:is(.tree-label, .tab-name).git-modified,
-:is(.tree-label, .tab-name).git-renamed {
+.tree-label.git-modified,
+.tree-label.git-renamed {
   color: var(--git-modified);
 }
-:is(.tree-label, .tab-name).git-added {
+.tree-label.git-added {
   color: var(--git-added);
 }
-:is(.tree-label, .tab-name).git-untracked {
+.tree-label.git-untracked {
   color: var(--git-untracked);
 }
-:is(.tree-label, .tab-name).git-deleted {
+.tree-label.git-deleted {
   color: var(--git-deleted);
   text-decoration: line-through;
 }
-:is(.tree-label, .tab-name).git-conflict {
+.tree-label.git-conflict {
   color: var(--git-conflict);
 }
-:is(.tree-label, .tab-name).git-ignored {
+.tree-label.git-ignored {
   color: var(--git-ignored);
 }
 .tree-row.git-ignored .tree-row-main {
@@ -245,7 +245,7 @@ kbd {
 .tree-row.git-ignored .tree-label {
   color: var(--git-ignored);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-ignored {
+.tree-label.git-scope-nested.git-ignored {
   color: var(--git-nested-ignored);
 }
 .tree-row.git-scope-nested.git-ignored .tree-row-main,
@@ -254,20 +254,20 @@ kbd {
 .tree-row.git-scope-nested.git-ignored .tree-label {
   color: var(--git-nested-ignored);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-modified,
-:is(.tree-label, .tab-name).git-scope-nested.git-renamed {
+.tree-label.git-scope-nested.git-modified,
+.tree-label.git-scope-nested.git-renamed {
   color: var(--git-nested-modified);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-added {
+.tree-label.git-scope-nested.git-added {
   color: var(--git-nested-added);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-untracked {
+.tree-label.git-scope-nested.git-untracked {
   color: var(--git-nested-untracked);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-deleted {
+.tree-label.git-scope-nested.git-deleted {
   color: var(--git-nested-deleted);
 }
-:is(.tree-label, .tab-name).git-scope-nested.git-conflict {
+.tree-label.git-scope-nested.git-conflict {
   color: var(--git-nested-conflict);
 }
 
@@ -328,24 +328,16 @@ kbd {
 [data-repo-color="rose"] { --repo-color: var(--repo-rose); }
 [data-repo-color="gold"] { --repo-color: var(--repo-gold); }
 
-.git-repo-marker,
-.tab-label[data-repo-color] .tab-name:not(.git-scope-nested) {
+/* An icon retains the nearest worktree color alongside a status-tinted
+ * filename. Keep ignored descendants muted. */
+.tree-row[data-repo-color]:not(.git-ignored) .tree-icon,
+.tree-row[data-repo-color]:not(.git-ignored) .git-metadata,
+.git-repo-marker {
   color: var(--repo-color);
 }
 
 .git-repo-marker {
   flex: none;
-}
-
-/* Keep the owner visible even when two repositories have the same status. */
-.tab-label[data-repo-color] {
-  box-shadow: inset 2px 0 var(--repo-color);
-}
-
-.tab-label .git-badge {
-  min-width: 0;
-  padding: 0;
-  font-size: 11px;
 }
 
 .tree-loading,
@@ -547,6 +539,7 @@ kbd {
 }
 
 .tab-bar {
+  position: relative;
   flex: 0 0 35px;
   display: flex;
   align-items: stretch;
@@ -562,6 +555,38 @@ kbd {
   min-width: 0;
   display: flex;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+/* Fallback for WebKit versions without scrollbar-width. */
+.tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-scroll-thumb {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 4px;
+  background: var(--fg-muted);
+  border-radius: 2px;
+  touch-action: none;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+.tab-scroll-thumb[data-scrolling] {
+  pointer-events: auto;
+  opacity: 1;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-scroll-thumb {
+    transition: none;
+  }
 }
 
 .tab-bar > span {

@@ -83,11 +83,15 @@ export function runProfileForPath(path: string): RunProfile | undefined {
   return RUN_PROFILES.find((profile) => profile.fileExtensions.includes(ext));
 }
 
-export function runProfileForDoc(doc: EditorDoc): RunProfile | undefined {
+export function runProfileForDoc(
+  doc: Pick<EditorDoc, "path" | "language">,
+): RunProfile | undefined {
   return runProfileForPath(doc.path) ?? runProfileForLanguage(doc.language);
 }
 
-export function hasRunProfileForDoc(doc: EditorDoc | null | undefined): boolean {
+export function hasRunProfileForDoc(
+  doc: Pick<EditorDoc, "kind" | "path" | "language"> | null | undefined,
+): boolean {
   return !!doc && doc.kind === "text" && !!runProfileForDoc(doc);
 }
 

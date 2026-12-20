@@ -47,14 +47,14 @@
   --pdf-highlight-active: rgba(174, 82, 36, 0.58);
   --pdf-highlight-active-border: rgba(174, 82, 36, 0.92);
 
-  /* Worktree colors for clean tabs and persistent branch markers. */
+  /* Worktree colors for Explorer icons and persistent branch markers. */
   --repo-sky: #58b2dc;
   --repo-violet: #bbbcde;
   --repo-mint: #66bab7;
   --repo-rose: #e87a90;
   --repo-gold: #ffb11b;
 
-  /* Git decoration colors (Explorer and tabs): Nippon Colors semantic set.
+  /* Explorer Git decoration colors: Nippon Colors semantic set.
    * Workspace-repo entries use the warm family (yamabuki, tokiwa, akabeni,
    * kakishibu, namari); nested-repo entries use a cool jewel family
    * (sora, fuji-murasaki, botan, usubeni) so scope reads at a glance. */

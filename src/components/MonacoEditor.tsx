@@ -10,7 +10,7 @@
 // jsdom. The editor *store*, language map, tab bar, and file I/O are unit-tested;
 // this wrapper is exercised by the `tauri dev` smoke test.
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import * as monaco from "monaco-editor";
 import EditorWorker from "monaco-editor/editor/editor.worker.js?worker";
 import JsonWorker from "monaco-editor/language/json/json.worker.js?worker";
@@ -18,6 +18,7 @@ import CssWorker from "monaco-editor/language/css/css.worker.js?worker";
 import HtmlWorker from "monaco-editor/language/html/html.worker.js?worker";
 import TsWorker from "monaco-editor/language/typescript/ts.worker.js?worker";
 import {
+  documentRows,
   isTextDoc,
   setPendingEditsFlusher,
   setDocumentSavedListener,
@@ -164,12 +165,31 @@ export default function MonacoEditor() {
   const currentPathRef = useRef<string | null>(null);
 
   const activePath = useEditorStore((s) => s.activePath);
-  // Subscribe to documents once. Cursor/selection changes leave the array
-  // untouched. Include instance identity for a batched close and reopen at
-  // the same path. Content edits must not rebind an existing model.
-  const docs = useEditorStore((s) => s.docs);
-  const openPaths = JSON.stringify(docs.filter(isTextDoc).map((d) => [d.instanceId, d.path]));
-  const reloadVersions = docs.map((d) => d.reloadVersion).join(",");
+  // Rebind only when a text document opens, closes or moves. A batched
+  // close/reopen at the same path is a new instance, even with identical text.
+  const openPaths = useEditorStore(
+    useMemo(
+      () =>
+        documentRows(
+          ({ instanceId, path }) => ({ instanceId, path }),
+          (row, doc) =>
+            row.instanceId === doc.instanceId && row.path === doc.path,
+          isTextDoc,
+        ),
+      [],
+    ),
+  );
+  const reloadVersions = useEditorStore(
+    useMemo(
+      () =>
+        documentRows(
+          (doc) => doc.reloadVersion,
+          (version, doc) => version === doc.reloadVersion,
+          isTextDoc,
+        ),
+      [],
+    ),
+  );
   const pendingReveal = useEditorStore((s) => s.pendingReveal);
   const lastDocMoves = useEditorStore((s) => s.lastDocMoves);
   // Per-document (keyed by LSP URI) debounce + pending model, so a change in
@@ -547,9 +567,7 @@ export default function MonacoEditor() {
   // Dispose models for documents that were closed (runs only when the open set
   // changes, not on every keystroke).
   useEffect(() => {
-    const open = new Map(
-      useEditorStore.getState().docs.filter(isTextDoc).map((d) => [d.path, d.instanceId]),
-    );
+    const open = new Map(openPaths.map((doc) => [doc.path, doc.instanceId]));
     for (const [path, model] of modelsRef.current) {
       if (!open.has(path) || open.get(path) !== modelDocuments.get(model)?.instanceId) {
         const uri = lspUriForModel(model);

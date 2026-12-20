@@ -19,6 +19,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 /// session that reused the same id is never torn down by a stale reader.
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum bytes in one reader message. Used by the emitter to decide
+/// whether another whole message can fit before receiving it.
+const PTY_READ_BYTES: usize = 4096;
+
 /// At most this many raw PTY chunks may wait for the event-emitter thread.
 /// Reader chunks are 4 KiB, so the queue retains at most roughly 256 KiB per
 /// terminal before applying backpressure to the PTY (plus one in-flight batch).
@@ -139,7 +143,7 @@ fn spawn_terminal_writer(
         .map(|_| ())
 }
 
-/// Coalesce reader chunks into one event payload: start from `first`, then keep
+/// Coalesce reader chunks into one event payload: start with the first read, then keep
 /// WAITING for more until the batch reaches `max_batch` bytes or `max_delay`
 /// elapses.
 ///
@@ -151,13 +155,14 @@ fn spawn_terminal_writer(
 /// main-thread script evaluation per 4 KiB instead of per 32 KiB.
 fn collect_batch(
     rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-    first: Vec<u8>,
+    batch: &mut Vec<u8>,
     max_batch: usize,
     max_delay: std::time::Duration,
-) -> Vec<u8> {
-    let mut batch = first;
+) {
     let deadline = std::time::Instant::now() + max_delay;
-    while batch.len() < max_batch {
+    // A short read can leave less than one full chunk of room. Keep the
+    // next chunk in the channel so this event never exceeds its byte cap.
+    while max_batch.saturating_sub(batch.len()) >= PTY_READ_BYTES {
         let now = std::time::Instant::now();
         if now >= deadline {
             break;
@@ -171,7 +176,6 @@ fn collect_batch(
             Err(_) => break,
         }
     }
-    batch
 }
 
 struct Session {
@@ -465,7 +469,7 @@ pub fn terminal_create(
     let app_for_reader = app.clone();
     let key_for_reader = key.clone();
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; PTY_READ_BYTES];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -521,8 +525,15 @@ pub fn terminal_create(
     let key_for_emitter = key.clone();
     let flow_for_emitter = output_flow.clone();
     std::thread::spawn(move || {
+        // Reuse one batch and one encoded string per emitter. Both grow
+        // on demand, so an idle shell allocates neither at startup.
+        let mut batch = Vec::new();
+        let mut encoded = String::new();
         while let Ok(first) = rx.recv() {
-            let batch = collect_batch(&rx, first, MAX_OUTPUT_BATCH, MAX_OUTPUT_DELAY);
+            batch.clear();
+            batch.extend_from_slice(&first);
+            drop(first);
+            collect_batch(&rx, &mut batch, MAX_OUTPUT_BATCH, MAX_OUTPUT_DELAY);
             // `emit_to` only queues a WebView evaluation and returns immediately.
             // Reserve a bounded slot first; xterm acknowledges after parsing so
             // background output applies real backpressure all the way to the PTY.
@@ -531,8 +542,10 @@ pub fn terminal_create(
             }
             // base64 (a JSON-safe string) instead of Vec<u8>, which Tauri
             // would serialize as a bloated JSON number array (~3.5x).
+            encoded.clear();
+            STANDARD.encode_string(&batch, &mut encoded);
             if app_for_thread
-                .emit_to(label.as_str(), &data_event, STANDARD.encode(&batch))
+                .emit_to(label.as_str(), &data_event, encoded.as_str())
                 .is_err()
             {
                 flow_for_emitter.acknowledge(1);
@@ -952,9 +965,10 @@ mod tests {
         });
 
         let first = receiver.recv().expect("first chunk");
-        let batch = collect_batch(
+        let mut batch = first;
+        collect_batch(
             &receiver,
-            first,
+            &mut batch,
             32 * 1024,
             std::time::Duration::from_millis(500),
         );
@@ -975,17 +989,39 @@ mod tests {
         }
 
         let first = receiver.recv().expect("first chunk");
-        let batch = collect_batch(
+        let mut batch = first;
+        collect_batch(
             &receiver,
-            first,
+            &mut batch,
             3 * 4096,
             std::time::Duration::from_millis(500),
         );
 
-        // Chunks are appended whole, so the cap is honoured on the next check:
-        // three 4 KiB chunks reach the 12 KiB cap exactly and the loop stops.
+        // Three whole reads fill the event. Leave the next one queued.
         assert_eq!(batch.len(), 3 * 4096);
         assert_eq!(receiver.try_recv().map(|c| c.len()).ok(), Some(4096));
+    }
+
+    #[test]
+    fn collect_batch_respects_the_event_limit_after_a_short_first_read() {
+        let (sender, receiver) = terminal_output_channel();
+        let first = vec![b'a'; 4095];
+        for _ in 0..8 {
+            sender.try_send(vec![b'b'; 4096]).expect("queue capacity");
+        }
+        drop(sender);
+
+        let mut batch = first;
+        collect_batch(
+            &receiver,
+            &mut batch,
+            MAX_OUTPUT_BATCH,
+            std::time::Duration::from_millis(500),
+        );
+        assert!(batch.len() <= MAX_OUTPUT_BATCH, "{} bytes", batch.len());
+        let mut all = batch;
+        all.extend(receiver.into_iter().flatten());
+        assert_eq!(all, [vec![b'a'; 4095], vec![b'b'; 8 * 4096]].concat());
     }
 
     #[test]
@@ -995,9 +1031,10 @@ mod tests {
 
         let first = receiver.recv().expect("first chunk");
         let started = std::time::Instant::now();
-        let batch = collect_batch(
+        let mut batch = first;
+        collect_batch(
             &receiver,
-            first,
+            &mut batch,
             32 * 1024,
             std::time::Duration::from_millis(20),
         );
@@ -1018,9 +1055,10 @@ mod tests {
         drop(sender);
 
         let first = receiver.recv().expect("first chunk");
-        let batch = collect_batch(
+        let mut batch = first;
+        collect_batch(
             &receiver,
-            first,
+            &mut batch,
             32 * 1024,
             std::time::Duration::from_secs(30),
         );

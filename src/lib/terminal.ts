@@ -70,6 +70,12 @@ export async function closePty(id: string): Promise<void> {
 
 /** Decode a base64 string (terminal output payload) to raw bytes. */
 function base64ToBytes(b64: string): Uint8Array {
+  // Modern WebViews can decode directly into the byte buffer. Older ones
+  // need an intermediate binary string and a per-byte copy.
+  const bytesType = Uint8Array as typeof Uint8Array & {
+    fromBase64?: (input: string) => Uint8Array;
+  };
+  if (bytesType.fromBase64) return bytesType.fromBase64(b64);
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {

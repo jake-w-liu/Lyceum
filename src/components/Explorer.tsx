@@ -3,6 +3,7 @@
 // and per-row actions for create / rename / delete. Directories load lazily.
 
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { ask, message } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -28,6 +29,8 @@ import {
 import { gitBadgeChar, gitStatusLabel } from "../lib/gitDecorations";
 import { useTreeStore } from "../state/treeStore";
 import {
+  type EditorDoc,
+  closeWithConfirm,
   confirmDiscard,
   flushPendingEdits,
   useEditorStore,
@@ -278,12 +281,6 @@ function clipboardFileToDirEntry(file: ClipboardFileEntry): DirEntry {
   };
 }
 
-interface ReplacementDocSnapshot {
-  content: string;
-  savedContent: string;
-  reloadVersion: number;
-}
-
 interface TransferOutcome {
   items: MovedPath[];
   blockedReplacementPaths: string[];
@@ -350,30 +347,6 @@ function surfaceTransferCleanupWarnings(items: MovedPath[]) {
     ),
   ];
   if (warnings.length > 0) void message(warnings.join("\n"));
-}
-
-function replacementDocSnapshot(doc: {
-  content: string;
-  savedContent: string;
-  reloadVersion: number;
-}): ReplacementDocSnapshot {
-  return {
-    content: doc.content,
-    savedContent: doc.savedContent,
-    reloadVersion: doc.reloadVersion,
-  };
-}
-
-function matchesReplacementSnapshot(
-  doc: { content: string; savedContent: string; reloadVersion: number },
-  snapshot: ReplacementDocSnapshot | undefined,
-): boolean {
-  return (
-    snapshot !== undefined &&
-    snapshot.content === doc.content &&
-    snapshot.savedContent === doc.savedContent &&
-    snapshot.reloadVersion === doc.reloadVersion
-  );
 }
 
 function flattenVisibleEntries(
@@ -451,21 +424,25 @@ function TreeNode({
   const children = useTreeStore((s) => s.children[entry.path]);
   const loadedAtNonce = useTreeStore((s) => s.loadedAtNonce[entry.path]);
   const refreshNonce = useTreeStore((s) => s.refreshNonce);
-  const gitStatus = useGitStore((s) =>
-    gitStatusForEntry(s, entry.path, entry.isDir),
+  // Git status skips clean files and the .git metadata itself. Resolve
+  // ownership independently, including worktrees whose .git is a file.
+  const { gitStatus, gitScope, repoRoot, repoColor } = useGitStore(
+    useShallow((s) => {
+      const repo = nestedRepository(s, entry.path);
+      const gitStatus = gitStatusForEntry(s, entry.path, entry.isDir);
+      return {
+        gitStatus,
+        gitScope: gitStatus
+          ? gitScopeForEntry(s, entry.path, entry.isDir)
+          : "workspace",
+        repoRoot: repo?.root,
+        repoColor: repo?.color,
+      } as const;
+    }),
   );
-  const gitScope = useGitStore((s) =>
-    gitScopeForEntry(s, entry.path, entry.isDir),
-  );
-  // A directory that is itself a nested repository root gets a permanent
-  // branch marker so the boundary of a nested repo is visible even when the
-  // repo is clean (no status to decorate).
-  const repoColor = useGitStore((s) => {
-    if (!entry.isDir) return undefined;
-    const repo = nestedRepository(s, entry.path);
-    return repo?.root === entry.path ? repo.color : undefined;
-  });
-  const isNestedRepoRoot = !!repoColor;
+  const isNestedRepoRoot = entry.isDir && repoRoot === entry.path;
+  const isMetadata =
+    entry.name === ".git" && repoRoot === parentDirectory(entry.path);
   const [renaming, setRenaming] = useState(false);
   const selected = selectedPaths.includes(entry.path);
   const displayScope: GitScope = isNestedRepoRoot ? "nested" : gitScope;
@@ -657,6 +634,7 @@ function TreeNode({
           gitClass
         }
         data-row-path={entry.path}
+        data-repo-color={repoColor}
         data-row-isdir={entry.isDir ? "1" : ""}
         draggable={!renaming}
         style={{ paddingLeft: 8 + depth * 12 }}
@@ -703,6 +681,7 @@ function TreeNode({
           data-isdir={entry.isDir ? "1" : ""}
           aria-expanded={entry.isDir ? expanded : undefined}
           title={rowTitle}
+          aria-description={repoRoot ? `Repository ${repoRoot}` : undefined}
           onClick={onActivate}
           onDoubleClick={() => {
             // A double-click opens the file; cancel any pending slow-click rename.
@@ -732,7 +711,7 @@ function TreeNode({
             <RenameInput initial={entry.name} onCommit={commitRename} />
           ) : (
             <span
-              className={"tree-label" + gitClass}
+              className={"tree-label" + gitClass + (isMetadata ? " git-metadata" : "")}
             >
               {entry.name}
             </span>
@@ -745,7 +724,6 @@ function TreeNode({
                 `git-badge${gitClass}` +
                 (isNestedRepoRoot && !gitStatus ? " git-scope-nested" : "")
               }
-              data-repo-color={repoColor}
               aria-hidden="true"
             >
               {isNestedRepoRoot && (
@@ -1188,9 +1166,7 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
       )
       .map((doc) => doc.path);
     for (const path of docsToClose) {
-      if (await confirmDiscard(path)) {
-        useEditorStore.getState().closeDoc(path);
-      }
+      await closeWithConfirm(path);
     }
   }
 
@@ -1306,8 +1282,8 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
 
   async function confirmDiscardForReplacement(
     targetPaths: string[],
-  ): Promise<Map<string, ReplacementDocSnapshot> | null> {
-    const approved = new Map<string, ReplacementDocSnapshot>();
+  ): Promise<WeakSet<EditorDoc> | null> {
+    const approved = new WeakSet<EditorDoc>();
     // Native prompts are sequential. Re-scan until every currently affected
     // doc still matches the exact state that was approved: a doc can be edited
     // after its early prompt while a later prompt is open, and a newly opened
@@ -1320,45 +1296,25 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
           targetPaths.some((target) => isSameOrDescendant(doc.path, target)),
         );
       for (const doc of affectedDocs) {
-        if (matchesReplacementSnapshot(doc, approved.get(doc.path))) continue;
+        // Editor documents are immutable. Even identical text in a reopened
+        // tab has its own identity and needs its own approval.
+        if (approved.has(doc) || !useEditorStore.getState().docs.includes(doc)) continue;
         if (!(await confirmDiscard(doc.path))) return null;
-        flushPendingEdits();
-        const current = useEditorStore
-          .getState()
-          .docs.find((candidate) => candidate.path === doc.path);
-        if (
-          current &&
-          targetPaths.some((target) =>
-            isSameOrDescendant(current.path, target),
-          )
-        ) {
-          approved.set(current.path, replacementDocSnapshot(current));
-        } else {
-          approved.delete(doc.path);
-        }
+        approved.add(doc);
       }
 
       flushPendingEdits();
-      const currentDocs = useEditorStore
-        .getState()
-        .docs.filter((doc) =>
-          targetPaths.some((target) => isSameOrDescendant(doc.path, target)),
-        );
-      if (
-        currentDocs.every((doc) =>
-          matchesReplacementSnapshot(doc, approved.get(doc.path)),
-        )
-      ) {
-        return new Map(
-          currentDocs.map((doc) => [doc.path, replacementDocSnapshot(doc)]),
-        );
-      }
+      const ready = useEditorStore.getState().docs.every((doc) =>
+        approved.has(doc) ||
+        !targetPaths.some((target) => isSameOrDescendant(doc.path, target)),
+      );
+      if (ready) return approved;
     }
   }
 
   async function closeReplacedDocs(
     transferred: MovedPath[],
-    snapshots: Map<string, ReplacementDocSnapshot>,
+    snapshots: WeakSet<EditorDoc>,
     approvedConflictPaths: string[],
   ): Promise<string[]> {
     const replacedItems = replacementTargetsForTransfer(
@@ -1388,14 +1344,16 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
       for (const { doc, replacement } of closable) {
         if (!replacement) continue;
         if (blocked.has(replacement.item.to)) continue;
-        if (
-          !matchesReplacementSnapshot(doc, snapshots.get(doc.path)) &&
-          !(await confirmDiscard(doc.path))
-        ) {
+        if (!useEditorStore.getState().docs.includes(doc)) continue;
+        if (!snapshots.has(doc) && !(await confirmDiscard(doc.path))) {
           blocked.add(replacement.item.to);
           continue;
         }
-        useEditorStore.getState().closeDoc(doc.path);
+        // An earlier prompt may have replaced this snapshot. Let the next
+        // pass check its current contents before closing it.
+        flushPendingEdits();
+        const editor = useEditorStore.getState();
+        if (editor.docs.includes(doc)) editor.closeDoc(doc.path);
       }
     }
     return [...blocked];

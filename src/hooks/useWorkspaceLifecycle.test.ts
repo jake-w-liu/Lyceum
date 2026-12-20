@@ -232,7 +232,60 @@ describe("useWorkspaceLifecycle", () => {
     );
   });
 
+  it("preserves edits made after a folder switch asked for confirmation", async () => {
+    seedWorkspaceScopedUi("/old", true);
+    const response = deferred<boolean>();
+    askMock.mockReturnValueOnce(response.promise);
+    renderHook(() => useWorkspaceLifecycle());
+    act(() => useWorkspaceStore.getState().openWorkspace("/new"));
+    useEditorStore.getState().updateContent("/old/main.ts", "unreviewed");
+    await act(async () => response.resolve(true));
+    expect(useWorkspaceStore.getState().rootPath).toBe("/old");
+    expect(useEditorStore.getState().docs[0]?.content).toBe("unreviewed");
+  });
+
+  it("invalidates a pending switch when the original folder is explicitly reopened", async () => {
+    seedWorkspaceScopedUi("/old", true);
+    const response = deferred<boolean>();
+    askMock.mockReturnValueOnce(response.promise);
+    renderHook(() => useWorkspaceLifecycle());
+    act(() => {
+      useWorkspaceStore.getState().openWorkspace("/new");
+      useWorkspaceStore.getState().openWorkspace("/old");
+    });
+    await act(async () => response.resolve(true));
+    expect(useWorkspaceStore.getState().rootPath).toBe("/old");
+    expect(useEditorStore.getState().docs[0]?.content).toBe("dirty");
+  });
+
+  it("cancels a pending folder switch on unmount", async () => {
+    seedWorkspaceScopedUi("/old", true);
+    const response = deferred<boolean>();
+    askMock.mockReturnValueOnce(response.promise);
+    const { unmount } = renderHook(() => useWorkspaceLifecycle());
+    act(() => useWorkspaceStore.getState().openWorkspace("/new"));
+    unmount();
+    await act(async () => response.resolve(true));
+    expect(useWorkspaceStore.getState().rootPath).toBe("/old");
+  });
+
   describe("window close guard", () => {
+    it("keeps edits typed while saving settings and allows another close", async () => {
+      seedWorkspaceScopedUi("/old");
+      const flush = deferred<void>();
+      flushSettingsPersistenceMock.mockReturnValueOnce(flush.promise);
+      renderHook(() => useWorkspaceLifecycle());
+      await waitFor(() => expect(getCloseHandler()).not.toBeNull());
+      await act(async () => getCloseHandler()!({ preventDefault: vi.fn() }));
+      expect(flushSettingsPersistenceMock).toHaveBeenCalledTimes(1);
+      useEditorStore.getState().updateContent("/old/main.ts", "new text");
+      await act(async () => flush.resolve());
+      expect(destroyMock).not.toHaveBeenCalled();
+      await act(async () => getCloseHandler()!({ preventDefault: vi.fn() }));
+      expect(askMock).toHaveBeenCalledTimes(1);
+      expect(destroyMock).toHaveBeenCalledTimes(1);
+    });
+
     it("destroys a clean window without prompting", async () => {
       seedWorkspaceScopedUi("/old", false);
       renderHook(() => useWorkspaceLifecycle());

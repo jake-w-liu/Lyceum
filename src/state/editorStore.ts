@@ -76,6 +76,20 @@ export function setDocumentSavedListener(listener: typeof savedListener): void {
   savedListener = listener;
 }
 
+// Document objects are immutable snapshots. An asynchronous discard prompt
+// can only approve edits that were present when it opened.
+export function dirtyDocuments(): Set<EditorDoc> {
+  flushPendingEdits();
+  return new Set(useEditorStore.getState().docs.filter(isDirty));
+}
+
+export function hasUnreviewedEdits(reviewed: ReadonlySet<EditorDoc>): boolean {
+  flushPendingEdits();
+  return useEditorStore
+    .getState()
+    .docs.some((doc) => isDirty(doc) && !reviewed.has(doc));
+}
+
 /**
  * Native yes/no confirmation via the dialog plugin. `window.confirm` is
  * unreliable in Tauri WebViews (can return immediately / render oddly), so use
@@ -160,6 +174,37 @@ export interface EditorActions {
 
 export type EditorState = EditorData & EditorActions;
 
+// Memoize a lightweight list of tab or model properties. Comparing just the
+// fields a subscriber needs avoids building path strings or rendering all tabs
+// on a content edit. The cached rows never include document text.
+export function documentRows<T>(
+  project: (doc: EditorDoc) => T,
+  matches: (row: T, doc: EditorDoc) => boolean,
+  include: (doc: EditorDoc) => boolean = () => true,
+) {
+  let previous: EditorDoc[] | undefined;
+  let rows: T[] = [];
+  return ({ docs }: EditorState): T[] => {
+    if (docs === previous) return rows;
+    previous = docs;
+    let count = 0;
+    for (const doc of docs) {
+      if (!include(doc)) continue;
+      if (count === rows.length || !matches(rows[count], doc)) {
+        const next: T[] = [];
+        for (const candidate of docs) {
+          if (include(candidate)) next.push(project(candidate));
+        }
+        rows = next;
+        return rows;
+      }
+      count++;
+    }
+    if (count < rows.length) rows = rows.slice(0, count);
+    return rows;
+  };
+}
+
 export const initialEditorData: EditorData = {
   docs: [],
   activePath: null,
@@ -214,6 +259,12 @@ async function closeDocs(
     }
     return { docs, activePath };
   });
+}
+
+// Use the same snapshot checks as batch close. Looking up only the path
+// after awaiting a prompt could close an entirely different tab.
+export function closeWithConfirm(path: string): Promise<void> {
+  return closeDocs(useEditorStore.setState, [path]);
 }
 
 export const useEditorStore = create<EditorState>()((set, get) => ({
@@ -386,7 +437,7 @@ export const useEditorStore = create<EditorState>()((set, get) => ({
     });
   },
 
-  setSelection: (text) => set({ selection: text }),
+  setSelection: (text) => set((s) => s.selection === text ? s : { selection: text }),
 
   setPendingReveal: (path, line, column) =>
     set({ pendingReveal: { path, line, column } }),

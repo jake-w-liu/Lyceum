@@ -10,6 +10,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: askMock }));
 
 import {
   confirmDiscard,
+  documentRows,
+  isTextDoc,
   setPendingEditsFlusher,
   getActiveDoc,
   initialEditorData,
@@ -409,5 +411,32 @@ describe("editorStore", () => {
     });
     store.clearPendingReveal();
     expect(useEditorStore.getState().pendingReveal).toBeNull();
+  });
+});
+
+describe("documentRows", () => {
+  it("ignores edits and viewer tabs but notices moved and reopened text models", () => {
+    const select = documentRows(
+      (doc) => ({ path: doc.path, id: doc.instanceId }),
+      (row, doc) => row.path === doc.path && row.id === doc.instanceId,
+      isTextDoc,
+    );
+    const snapshot = () => select(useEditorStore.getState());
+    const editor = useEditorStore.getState();
+    const file = { path: "/w/file.ts", content: "", language: "typescript" };
+    editor.openDoc(file);
+    const first = snapshot();
+    editor.updateContent(file.path, "edit");
+    editor.openDoc({ path: "/w/file.pdf", content: "", language: "pdf", kind: "pdf" });
+    expect(snapshot()).toBe(first);
+    editor.closeDoc(file.path);
+    editor.openDoc(file);
+    const second = snapshot();
+    expect(second[0].id).not.toBe(first[0].id);
+    expect(second[0].path).toBe(file.path);
+    editor.moveDocPaths([{ from: file.path, to: "/w/moved.ts" }]);
+    expect(snapshot()).toEqual([{ path: "/w/moved.ts", id: second[0].id }]);
+    editor.closeDoc("/w/moved.ts");
+    expect(snapshot()).toEqual([]);
   });
 });

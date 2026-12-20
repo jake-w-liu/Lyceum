@@ -40,7 +40,7 @@ export function useWorkspaceFileWatcher(): void {
         void useGitStore.getState().refresh();
       }
     };
-    // Tabs outlive Explorer. Subscribe once per workspace even if the sidebar
+    // Keep Git status current across Explorer remounts, even if the sidebar
     // is hidden or showing search. Mutations and manual refresh bump the nonce.
     const unsubscribe = useTreeStore.subscribe((state, previous) => {
       if (state.refreshNonce !== previous.refreshNonce) refresh();

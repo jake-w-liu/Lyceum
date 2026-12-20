@@ -6,7 +6,7 @@
 import { useEffect } from "react";
 import { isMac } from "./useLayoutKeybindings";
 import {
-  confirmDiscard,
+  closeWithConfirm,
   flushPendingEdits,
   getActiveDoc,
   isDirty,
@@ -89,9 +89,7 @@ export function focusAdjacentTab(dir: 1 | -1): void {
 /** Close the active tab, if any. Prompts before discarding unsaved changes. */
 export async function closeActiveTab(): Promise<void> {
   const { activePath } = useEditorStore.getState();
-  if (activePath && (await confirmDiscard(activePath))) {
-    useEditorStore.getState().closeDoc(activePath);
-  }
+  if (activePath) await closeWithConfirm(activePath);
 }
 
 export function useEditorKeybindings(): void {

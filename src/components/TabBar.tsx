@@ -2,7 +2,7 @@
 // indicator, an unsaved (dirty) dot, per-tab close buttons, and editor actions.
 // Reads and drives editor state via useEditorStore.
 
-import { memo, useEffect, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { Icon } from "./Icon";
 import {
   isInlinePreviewPath,
@@ -12,18 +12,11 @@ import { runActiveCode } from "../lib/codeRun";
 import { runLatexBuild } from "../lib/latexBuild";
 import { hasRunProfileForDoc } from "../lib/runProfiles";
 import {
-  confirmDiscard,
+  closeWithConfirm,
+  documentRows,
   isDirty,
   useEditorStore,
-  type EditorDoc,
 } from "../state/editorStore";
-import { gitBadgeChar, gitStatusLabel } from "../lib/gitDecorations";
-import {
-  gitScopeForEntry,
-  gitStatusForEntry,
-  nestedRepository,
-  useGitStore,
-} from "../state/gitStore";
 import { useLayoutStore } from "../state/layoutStore";
 import { useOutputStore } from "../state/outputStore";
 import {
@@ -41,8 +34,122 @@ function wheelDeltaToPixels(
   return delta;
 }
 
-// Content edits can update the docs array on every keystroke. Keep repository
-// lookups independent of editor text and expose the exact owner in the tooltip.
+function revealActiveTab(list: HTMLDivElement) {
+  list.querySelector(".tab.active")?.scrollIntoView?.({
+    inline: "nearest",
+    block: "nearest",
+  });
+}
+
+// WebKit can keep its overlay scrollbar on top of tab names while the
+// pointer is over the strip. Leave scrolling native and show a thin thumb
+// at the bottom only while moving. Avoid rendering every tab on each frame.
+function useTabScrolling() {
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const list = tabListRef.current!;
+    const thumb = thumbRef.current!;
+    let idleTimer: number | undefined;
+    let drag: { id: number; x: number; left: number; scale: number } | null =
+      null;
+
+    function hide() {
+      window.clearTimeout(idleTimer);
+      thumb.removeAttribute("data-scrolling");
+    }
+
+    function show() {
+      const width = list.clientWidth;
+      const total = list.scrollWidth;
+      if (!width || total <= width) return hide();
+      // Keep a grab target even for hundreds of tabs. The thumb must
+      // still have room to travel across a very narrow editor.
+      const size = Math.max(Math.min(24, width / 2), (width * width) / total);
+      const progress = Math.max(
+        0,
+        Math.min(1, list.scrollLeft / (total - width)),
+      );
+      thumb.style.width = size + "px";
+      thumb.style.transform = `translateX(${(width - size) * progress}px)`;
+      thumb.setAttribute("data-scrolling", "");
+      window.clearTimeout(idleTimer);
+      // Bridge short pauses within a wheel gesture, including momentum.
+      if (!drag) idleTimer = window.setTimeout(hide, 450);
+    }
+
+    function onWheel(event: WheelEvent) {
+      // The browser already handles horizontal gestures. React's delegated
+      // wheel listener is passive and cannot cancel a second horizontal move.
+      if (event.ctrlKey || event.defaultPrevented) return;
+      const horizontal = Math.abs(event.deltaX) >= Math.abs(event.deltaY);
+      // The thumb is a sibling of the scrollable element. When it moves
+      // under the pointer, forward both axes so the gesture continues.
+      if (horizontal && event.currentTarget !== thumb) return;
+      if (list.scrollWidth <= list.clientWidth) return;
+      const before = list.scrollLeft;
+      list.scrollLeft += wheelDeltaToPixels(
+        horizontal ? event.deltaX : event.deltaY,
+        event.deltaMode,
+        list.clientWidth,
+      );
+      if (event.cancelable && list.scrollLeft !== before)
+        event.preventDefault();
+    }
+
+    function startDrag(event: PointerEvent) {
+      if (event.button !== 0 || drag) return;
+      const travel = list.clientWidth - thumb.getBoundingClientRect().width;
+      if (travel <= 0 || list.scrollWidth <= list.clientWidth) return;
+      thumb.setPointerCapture(event.pointerId);
+      drag = {
+        id: event.pointerId,
+        x: event.clientX,
+        left: list.scrollLeft,
+        scale: (list.scrollWidth - list.clientWidth) / travel,
+      };
+      window.clearTimeout(idleTimer);
+    }
+    function moveDrag(event: PointerEvent) {
+      if (drag?.id === event.pointerId) {
+        list.scrollLeft = drag.left + (event.clientX - drag.x) * drag.scale;
+      }
+    }
+    function endDrag(event: PointerEvent) {
+      if (drag?.id !== event.pointerId) return;
+      drag = null;
+      show();
+    }
+
+    const resize = new ResizeObserver(() => {
+      hide();
+      revealActiveTab(list);
+    });
+    resize.observe(list);
+    list.addEventListener("wheel", onWheel, { passive: false });
+    list.addEventListener("scroll", show);
+    thumb.addEventListener("wheel", onWheel, { passive: false });
+    thumb.addEventListener("pointerdown", startDrag);
+    thumb.addEventListener("pointermove", moveDrag);
+    thumb.addEventListener("lostpointercapture", endDrag);
+    return () => {
+      resize.disconnect();
+      hide();
+      list.removeEventListener("wheel", onWheel);
+      list.removeEventListener("scroll", show);
+      thumb.removeEventListener("wheel", onWheel);
+      thumb.removeEventListener("pointerdown", startDrag);
+      thumb.removeEventListener("pointermove", moveDrag);
+      thumb.removeEventListener("lostpointercapture", endDrag);
+    };
+  }, []);
+
+  return { tabListRef, thumbRef };
+}
+
+// Typing replaces the docs array. Only labels whose visible state changed
+// need to update.
 const TabLabel = memo(function TabLabel({
   path,
   name,
@@ -55,27 +162,13 @@ const TabLabel = memo(function TabLabel({
   active: boolean;
 }) {
   const setActive = useEditorStore((s) => s.setActive);
-  const git = useGitStore();
-  const repo = nestedRepository(git, path);
-  const status = gitStatusForEntry(git, path, false);
-  const scope = repo ? "nested" : gitScopeForEntry(git, path, false);
-  const decoration = status ? ` git-${status} git-scope-${scope}` : "";
-  const description = [
-    repo ? `Repository ${repo.root}` : "",
-    status ? gitStatusLabel(status, scope) : "",
-  ]
-    .filter(Boolean)
-    .join(" — ");
-
   return (
     <button
       type="button"
       role="tab"
       aria-selected={active}
-      aria-description={description || undefined}
       className="tab-label"
-      data-repo-color={repo?.color}
-      title={description ? `${path}\n${description}` : path}
+      title={path}
       onClick={() => setActive(path)}
     >
       {dirty && (
@@ -83,82 +176,71 @@ const TabLabel = memo(function TabLabel({
           ●
         </span>
       )}
-      {repo && <Icon name="git-branch" size={12} className="git-repo-marker" />}
-      <span className={"tab-name" + decoration}>{name}</span>
-      {status && status !== "ignored" && (
-        <span className={"git-badge" + decoration} aria-hidden="true">
-          {gitBadgeChar(status, false, scope)}
-        </span>
-      )}
+      <span className="tab-name">{name}</span>
     </button>
   );
 });
 
 export function TabBar() {
-  const docs = useEditorStore((s) => s.docs);
+  const docs = useEditorStore(
+    useMemo(
+      () =>
+        documentRows(
+          (doc) => ({
+            path: doc.path,
+            name: doc.name,
+            kind: doc.kind,
+            language: doc.language,
+            dirty: isDirty(doc),
+          }),
+          (row, doc) =>
+            row.path === doc.path &&
+            row.name === doc.name &&
+            row.kind === doc.kind &&
+            row.language === doc.language &&
+            row.dirty === isDirty(doc),
+        ),
+      [],
+    ),
+  );
   const activePath = useEditorStore((s) => s.activePath);
-  const closeDoc = useEditorStore((s) => s.closeDoc);
   const closeAllDocs = useEditorStore((s) => s.closeAllDocs);
   const editorPreview = useLayoutStore((s) => s.editorPreview);
   const toggleEditorPreview = useLayoutStore((s) => s.toggleEditorPreview);
   const outputRunning = useOutputStore((s) => s.running);
 
-  const tabListRef = useRef<HTMLDivElement>(null);
-
-  // Keep the active tab in view when activation happens off-screen (e.g. via
-  // quick open or Ctrl+Tab) in an overflowing tab strip.
-  useEffect(() => {
-    if (!activePath) return;
-    tabListRef.current
-      ?.querySelector(".tab.active")
-      ?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-  }, [activePath]);
-
-  // Confirm-dirty-then-close shared by the close button, middle-click, and the
-  // tab context menu. `confirmDiscard` is async (native dialog).
-  async function closeWithConfirm(path: string) {
-    if (await confirmDiscard(path)) closeDoc(path);
-  }
-
+  const { tabListRef, thumbRef } = useTabScrolling();
   const activeDoc = docs.find((d) => d.path === activePath);
+  const activeDirty = activeDoc?.dirty;
+
+  useLayoutEffect(() => {
+    if (tabListRef.current) revealActiveTab(tabListRef.current);
+  }, [activePath, activeDirty, docs.length, tabListRef]);
+
   const canPreview = !!activeDoc && isInlinePreviewPath(activeDoc.path);
   const canLatexPreview =
     activeDoc?.kind === "text" && isTexSourcePath(activeDoc.path);
   const canRun = hasRunProfileForDoc(activeDoc);
   const previewing = canPreview && editorPreview;
 
-  function openTabMenu(e: React.MouseEvent, doc: EditorDoc) {
+  function openTabMenu(e: React.MouseEvent, path: string) {
     e.preventDefault();
     const store = useEditorStore.getState();
     const items: ContextMenuItem[] = [
       {
         label: "Close",
-        run: () => void closeWithConfirm(doc.path),
+        run: () => void closeWithConfirm(path),
       },
       {
         label: "Close Others",
-        run: () => void store.closeOtherDocs(doc.path),
+        run: () => void store.closeOtherDocs(path),
         separatorBefore: true,
       },
-      { label: "Close to the Right", run: () => void store.closeDocsToRight(doc.path) },
+      { label: "Close to the Right", run: () => void store.closeDocsToRight(path) },
       { label: "Close Saved", run: () => void store.closeSavedDocs() },
       { label: "Close All", run: () => void store.closeAllDocs() },
     ];
     useContextMenuStore.getState().openMenu(e.clientX, e.clientY, items);
-  }
-
-  function onTabListWheel(e: React.WheelEvent<HTMLDivElement>) {
-    const el = e.currentTarget;
-    if (el.scrollWidth <= el.clientWidth) return;
-
-    const rawDelta =
-      Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-    const delta = wheelDeltaToPixels(rawDelta, e.deltaMode, el.clientWidth);
-    if (delta === 0) return;
-
-    const before = el.scrollLeft;
-    el.scrollLeft += delta;
-    if (el.scrollLeft !== before) e.preventDefault();
   }
 
   return (
@@ -168,7 +250,6 @@ export function TabBar() {
         role="tablist"
         aria-label="Open editors"
         ref={tabListRef}
-        onWheel={onTabListWheel}
       >
         {docs.map((doc) => {
           const active = doc.path === activePath;
@@ -176,7 +257,7 @@ export function TabBar() {
             <div
               className={"tab" + (active ? " active" : "")}
               key={doc.path}
-              onContextMenu={(e) => openTabMenu(e, doc)}
+              onContextMenu={(e) => openTabMenu(e, doc.path)}
               // Middle-click closes the tab (VS Code behavior), with the same
               // dirty-confirm path as the close button.
               onAuxClick={(e) => {
@@ -190,7 +271,7 @@ export function TabBar() {
                 path={doc.path}
                 name={doc.name}
                 active={active}
-                dirty={isDirty(doc)}
+                dirty={doc.dirty}
               />
               <button
                 type="button"
@@ -204,6 +285,7 @@ export function TabBar() {
           );
         })}
       </div>
+      <div ref={thumbRef} className="tab-scroll-thumb" aria-hidden="true" />
       <div className="tab-actions" aria-label="Editor actions">
         {canPreview && (
           <button

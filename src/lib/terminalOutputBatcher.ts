@@ -77,7 +77,7 @@ interface PendingChunk {
 
 export function createOutputBatcher(opts: OutputBatcherOptions): OutputBatcher {
   const idleFlushDelayMs = opts.idleFlushDelayMs ?? DEFAULT_IDLE_FLUSH_DELAY_MS;
-  const pending: PendingChunk[] = [];
+  const pending: (PendingChunk | undefined)[] = [];
   let pendingHead = 0;
   let frameHandle: number | null = null;
   let timerHandle: number | null = null;
@@ -99,13 +99,15 @@ export function createOutputBatcher(opts: OutputBatcherOptions): OutputBatcher {
     const batch: Uint8Array[] = [];
     const callbacks: Array<() => void> = [];
     while (pendingHead < pending.length && total < limit) {
-      const chunk = pending[pendingHead];
+      const chunk = pending[pendingHead]!;
       const remaining = limit - total;
       if (chunk.bytes.length <= remaining) {
         batch.push(chunk.bytes);
         total += chunk.bytes.length;
         if (chunk.onConsumed) callbacks.push(chunk.onConsumed);
-        pendingHead += 1;
+        // The queue may never drain under sustained output. Release the
+        // consumed byte buffer and callback before the next compaction.
+        pending[pendingHead++] = undefined;
       } else {
         batch.push(chunk.bytes.subarray(0, remaining));
         pending[pendingHead] = {

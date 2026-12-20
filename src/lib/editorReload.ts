@@ -27,33 +27,40 @@ export async function reloadOpenEditorPaths(paths: string[]): Promise<void> {
     }
 
     if (!isTextDoc(doc) || doc.content !== doc.savedContent) continue;
-    void reloadCleanTextDoc(doc.path);
+    void reloadCleanTextDoc(doc.path, doc.instanceId);
   }
 }
 
-// Per-path read serialization. Two separate watcher batches can fire a read for
-// the SAME path before the first resolves; if an older read's apply advances
-// savedContent, the save-during-read guard in replaceCleanContentFromDisk would
-// then reject the second (newer) read's bytes and leave the editor stale vs disk.
-// Chaining per path makes each read observe the previous read's applied state, so
-// the newest disk bytes always win. The common no-overlap case runs applyDiskRead
-// synchronously, so a single reload adds no extra latency or microtask hops.
-const inFlightReads = new Map<string, Promise<void>>();
+// Keep one active read and at most one trailing read per path. Events
+// arriving during a slow read only need the newest on-disk snapshot.
+const inFlightReads = new Map<string, { next: number | null }>();
 
-function reloadCleanTextDoc(path: string): Promise<void> {
-  const prev = inFlightReads.get(path);
-  const next = prev ? prev.then(() => applyDiskRead(path)) : applyDiskRead(path);
-  inFlightReads.set(path, next);
-  void next.finally(() => {
-    if (inFlightReads.get(path) === next) inFlightReads.delete(path);
-  });
-  return next;
+async function reloadCleanTextDoc(path: string, instanceId: number): Promise<void> {
+  const active = inFlightReads.get(path);
+  if (active) {
+    active.next = instanceId;
+    return;
+  }
+
+  const queue: { next: number | null } = { next: instanceId };
+  inFlightReads.set(path, queue);
+  try {
+    while (queue.next !== null) {
+      const id = queue.next;
+      queue.next = null;
+      await applyDiskRead(path, id);
+    }
+  } finally {
+    inFlightReads.delete(path);
+  }
 }
 
-async function applyDiskRead(path: string): Promise<void> {
+async function applyDiskRead(path: string, instanceId: number): Promise<void> {
   // Re-read live state: a previous chained read (or an in-editor edit) may have
   // changed the doc since this read was enqueued.
-  const doc = useEditorStore.getState().docs.find((d) => d.path === path);
+  const doc = useEditorStore.getState().docs.find(
+    (d) => d.path === path && d.instanceId === instanceId,
+  );
   if (!doc || !isTextDoc(doc) || doc.content !== doc.savedContent) return;
   // Capture savedContent BEFORE the async read. If the user saves new content
   // during the read's IPC round-trip, savedContent changes and the store action

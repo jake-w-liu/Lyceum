@@ -3,9 +3,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import {
   askDiscard,
-  flushPendingEdits,
+  dirtyDocuments,
+  hasUnreviewedEdits,
   initialEditorData,
-  isDirty,
   useEditorStore,
 } from "../state/editorStore";
 import { useGitStore } from "../state/gitStore";
@@ -30,25 +30,19 @@ export function resetWorkspaceScopedUi(): void {
   useLspStatusStore.setState(initialLspStatusData, false);
 }
 
-export function hasDirtyWorkspaceDocs(): boolean {
-  // Commit any debounced editor->store write first so the check can't miss
-  // edits typed within the last debounce window.
-  flushPendingEdits();
-  return useEditorStore.getState().docs.some(isDirty);
-}
-
 export function useWorkspaceLifecycle(): void {
   // Guard workspace switches behind a discard confirmation for dirty docs.
   useEffect(() => {
     let previousRoot = useWorkspaceStore.getState().rootPath;
-    let switchSeq = 0;
+    let disposed = false;
     let applying = false;
-    return useWorkspaceStore.subscribe((state) => {
+    const unsubscribe = useWorkspaceStore.subscribe((state) => {
       if (applying) return;
       const nextRoot = state.rootPath;
       if (nextRoot === previousRoot) return;
-      if (hasDirtyWorkspaceDocs()) {
-        const requestSeq = ++switchSeq;
+      const reviewed = dirtyDocuments();
+      if (reviewed.size) {
+        const requestSeq = state.rootChangeSeq;
         // The native ask dialog is async, so we cannot block the subscriber:
         // revert the root synchronously, then re-apply the switch only if the
         // user confirms discarding.
@@ -60,10 +54,11 @@ export function useWorkspaceLifecycle(): void {
         applying = false;
         void askDiscard("Discard unsaved changes before switching folders?").then(
           (ok) => {
-            if (!ok) return;
-            if (requestSeq !== switchSeq) return;
-            // The user may have switched/closed again while the dialog was up.
-            if (useWorkspaceStore.getState().rootPath !== previousRoot) return;
+            if (disposed || !ok) return;
+            // An explicit reopen of the original folder also supersedes this request.
+            const current = useWorkspaceStore.getState();
+            if (current.rootChangeSeq !== requestSeq || current.rootPath !== previousRoot) return;
+            if (hasUnreviewedEdits(reviewed)) return;
             previousRoot = nextRoot;
             resetWorkspaceScopedUi();
             applying = true;
@@ -76,10 +71,13 @@ export function useWorkspaceLifecycle(): void {
         );
         return;
       }
-      switchSeq += 1;
       previousRoot = nextRoot;
       resetWorkspaceScopedUi();
     });
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
   }, []);
 
   // Guard the native window close (traffic-light / Alt+F4) behind the same
@@ -105,7 +103,8 @@ export function useWorkspaceLifecycle(): void {
           closeRequestPending = true;
           void (async () => {
             try {
-              if (hasDirtyWorkspaceDocs()) {
+              const reviewed = dirtyDocuments();
+              if (reviewed.size) {
                 const ok = await askDiscard(
                   "Discard unsaved changes and close the window?",
                 );
@@ -116,7 +115,7 @@ export function useWorkspaceLifecycle(): void {
               }
               closing = true;
               await flushSettingsPersistence();
-              if (disposed) {
+              if (disposed || hasUnreviewedEdits(reviewed)) {
                 closing = false;
                 return;
               }

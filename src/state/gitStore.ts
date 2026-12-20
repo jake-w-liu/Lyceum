@@ -1,4 +1,4 @@
-// Git decoration state (Zustand) for Explorer and editor tabs.
+// Git decoration state (Zustand) for Explorer.
 //
 // Holds the working-tree status of changed files (absolute path -> status) plus
 // a derived per-folder rollup so a collapsed directory can show that it contains
