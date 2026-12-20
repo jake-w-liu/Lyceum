@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ipcMocks = vi.hoisted(() => ({
@@ -742,7 +742,7 @@ describe("PdfViewer", () => {
     );
   });
 
-  it("centers a link's point destination vertically in the scroll pane", async () => {
+  it.each([400, 268])("keeps the link destination centered in a %ipx pane after page measurement", async (height) => {
     const dest = [1, { name: "XYZ" }, 0, 120, null];
     pdfMocks.getAnnotations.mockResolvedValue([{ id: "link-1", dest }]);
     pdfMocks.annotationLayerRender.mockImplementation(
@@ -782,7 +782,7 @@ describe("PdfViewer", () => {
     );
     const scroll = container.querySelector(".pdf-scroll") as HTMLDivElement;
     const page2 = container.querySelector('[data-page="2"]') as HTMLElement;
-    // Page 2 sits at scroll-space top 1000; pane shows 400px of content.
+    // Page 2 sits at scroll-space top 1000 with a 12px inter-page gap.
     // Viewport-relative rect (see the clamp test) so pageOffset stays stable
     // across scroll-anchor re-pins.
     page2.getBoundingClientRect = () =>
@@ -797,18 +797,23 @@ describe("PdfViewer", () => {
         y: 1000 - scroll.scrollTop,
         toJSON: () => ({}),
       }) as DOMRect;
-    Object.defineProperty(scroll, "clientHeight", { value: 400 });
+    Object.defineProperty(scroll, "clientHeight", { value: height });
+    if (height === 268) {
+      // The visible region begins at y=992, in the gap between pages.
+      const first = container.querySelector('[data-page="1"]') as HTMLElement;
+      Object.defineProperties(first, { offsetTop: { value: 748 }, offsetHeight: { value: 240 } });
+      Object.defineProperties(page2, { offsetTop: { value: 1000 }, offsetHeight: { value: 240 } });
+    }
 
-    fireEvent.click(container.querySelector(".pdf-annotation-layer a")!);
-
-    // PDF y=120 converts to a viewport top of 120: the destination's content
-    // position is 1120. Centering targets scrollTop = dest - padding.top -
-    // (clientHeight - padding.top)/2 = 1120 - 12 - 194 = 914, putting the
-    // point at 206 — the middle of the visible 12..400 region — not at top.
-    await waitFor(() => expect(scroll.scrollTop).toBe(914));
-    await waitFor(() =>
-      expect(screen.getByLabelText("Page number")).toHaveValue("2"),
-    );
+    // Settle the destination and the subsequent render/size commit before
+    // checking the final scroll. A transient correct first write is insufficient.
+    await act(async () => {
+      fireEvent.click(container.querySelector(".pdf-annotation-layer a")!);
+    });
+    expect(pdfMocks.pageRender).toHaveBeenCalledTimes(2);
+    // PDF y=120 maps to y=1120. Center it in the visible 12..height region.
+    expect(scroll.scrollTop).toBe(1120 - 12 - (height - 12) / 2);
+    expect(screen.getByLabelText("Page number")).toHaveValue("2");
   });
 
   it("keeps a centered page centered when zooming past the pane width", async () => {

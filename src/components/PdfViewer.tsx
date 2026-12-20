@@ -106,6 +106,7 @@ function fallbackVisiblePages(center: number, numPages: number): Set<number> {
 type ViewportAnchor = {
   pageNumber: number;
   ratioY: number;
+  gapY: number;
   ratioX: number;
 };
 
@@ -221,9 +222,15 @@ function captureViewportAnchor(
   const offset = pageOffset(wrap, pageEl);
   const height = Math.max(1, offset.height);
   const width = Math.max(1, offset.width);
+  // A centered link can put the viewport edge in the gap before the
+  // target page. Scale the in-page portion only. Keep the signed distance
+  // through the fixed CSS gap when a late measurement repositions the page.
+  const relativeY = viewportY - offset.top;
+  const insideY = Math.min(height, Math.max(0, relativeY));
   return {
     pageNumber,
-    ratioY: Math.min(1, Math.max(0, (viewportY - offset.top) / height)),
+    ratioY: insideY / height,
+    gapY: relativeY - insideY,
     ratioX: Math.min(1, Math.max(0, (viewportX - offset.left) / width)),
   };
 }
@@ -1403,7 +1410,7 @@ export default function PdfViewer({ path }: { path: string }) {
     const offset = pageOffset(wrap, pageEl);
     wrap.scrollTop = Math.max(
       0,
-      offset.top + offset.height * anchor.ratioY - padding.top,
+      offset.top + offset.height * anchor.ratioY + anchor.gapY - padding.top,
     );
     // ratioX anchors the viewport's horizontal center (see
     // captureViewportAnchor), so the restore mirrors the same center.
@@ -1442,7 +1449,7 @@ export default function PdfViewer({ path }: { path: string }) {
     const offset = pageOffset(wrap, pageEl);
     const nextTop = Math.max(
       0,
-      offset.top + offset.height * anchor.ratioY - padding.top,
+      offset.top + offset.height * anchor.ratioY + anchor.gapY - padding.top,
     );
     // Only correct a genuine shift; avoid a no-op write that would spam scroll
     // events and, under fixed test layouts, move nothing.
