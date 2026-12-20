@@ -2,27 +2,32 @@
 
 export const ZOOM_MIN = 0.25;
 export const ZOOM_MAX = 5;
+// Toolbar actions use reciprocal 25% steps. A conventional 100 CSS pixel
+// wheel notch changes the scale by exactly one toolbar step.
+const ZOOM_STEP = 1.25;
+const WHEEL_PIXELS_PER_STEP = 100;
 
 export function clampZoom(z: number): number {
+  if (Number.isNaN(z)) return 1; // 100% until a valid scale is available.
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
 }
 
 export function zoomIn(z: number): number {
-  return clampZoom(z * 1.25);
+  return clampZoom(z * ZOOM_STEP);
 }
 
 export function zoomOut(z: number): number {
-  return clampZoom(z / 1.25);
+  return clampZoom(z / ZOOM_STEP);
 }
 
 export function zoomFromWheel(z: number, deltaY: number): number {
-  if (deltaY === 0) return clampZoom(z);
-  return clampZoom(z * Math.exp(-deltaY / 500));
+  if (deltaY === 0 || !Number.isFinite(deltaY)) return clampZoom(z);
+  return clampZoom(z * ZOOM_STEP ** (-deltaY / WHEEL_PIXELS_PER_STEP));
 }
 
 export function clampPage(page: number, total: number): number {
-  if (total < 1) return 1;
-  return Math.min(total, Math.max(1, Math.round(page)));
+  if (!Number.isFinite(total) || total < 1 || Number.isNaN(page)) return 1;
+  return Math.min(Math.floor(total), Math.max(1, Math.round(page)));
 }
 
 /**
@@ -30,14 +35,10 @@ export function clampPage(page: number, total: number): number {
  * Beyond this, huge pages at high zoom on HiDPI displays cost hundreds of MB
  * of RGBA and can exceed WebKit's canvas size limits (rendering blank).
  */
-export const MAX_CANVAS_PIXELS = 1 << 25; // 2^25 ≈ 33.5M pixels
+// A single physical RGBA surface can use at most 128 MiB.
+const MAX_CANVAS_BYTES = 128 * 1024 * 1024;
+export const MAX_CANVAS_PIXELS = MAX_CANVAS_BYTES / 4;
 
-/**
- * Reduce `outputScale` (the devicePixelRatio multiplier) just enough that a
- * `width × height` CSS-pixel canvas stays within `maxPixels` total pixels.
- * The canvas is then stretched to its CSS size, trading sharpness at extreme
- * zoom for bounded memory and a canvas the platform can actually paint.
- */
 /**
  * Largest single canvas side (in device pixels) WebKit will reliably paint.
  * The area cap alone allows a very elongated page (small area, huge one side)
@@ -45,6 +46,9 @@ export const MAX_CANVAS_PIXELS = 1 << 25; // 2^25 ≈ 33.5M pixels
  */
 export const MAX_CANVAS_SIDE = 16384;
 
+/** Reduce device scale to fit both the total area and each canvas side.
+ * CSS dimensions remain unchanged so page links still align at extreme zoom.
+ */
 export function capOutputScale(
   width: number,
   height: number,

@@ -1519,6 +1519,18 @@ describe("Explorer", () => {
     expect(copyPaths).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts a second distinct paste immediately after key release", async () => {
+    vi.mocked(readClipboardFilePaths).mockResolvedValue({ entries: [], changeCount: 42 });
+    const { container } = render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
+    await screen.findByText("README.md");
+    const explorer = container.querySelector(".explorer") as HTMLElement;
+    vi.mocked(readClipboardFilePaths).mockClear();
+    fireEvent.keyDown(explorer, { key: "v", metaKey: true });
+    fireEvent.keyUp(explorer, { key: "v", metaKey: true });
+    fireEvent(explorer, new Event("paste", { bubbles: true }));
+    await waitFor(() => expect(readClipboardFilePaths).toHaveBeenCalledTimes(2));
+  });
+
   it("does nothing when the OS pasteboard holds no files", async () => {
     vi.mocked(readClipboardFilePaths).mockResolvedValue({
       entries: [],

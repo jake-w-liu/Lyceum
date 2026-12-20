@@ -51,15 +51,15 @@ import { documentPath, workspaceDocumentPath } from "../lsp/lspProtocol";
 import { serverForLanguage } from "../lsp/servers";
 import { setActiveEditor } from "../lib/editorBridge";
 import { commandRegistry } from "../commands/commandRegistry";
+import { EDIT_DEBOUNCE_MS } from "../lib/uiTiming";
 import { reconcileMapMove } from "../lib/rekeyMapEntry";
 
 // Monotonic LSP document version (incremented on every edit across models).
 let lspChangeVersion = 1;
-// Coalesce per-keystroke edits into one LSP didChange notification.
-const LSP_DIDCHANGE_DEBOUNCE_MS = 150;
-// Coalesce per-keystroke editor->store content writes (each one copies the
-// whole document; a 10 MB file would otherwise produce tens of MB/s garbage).
-const STORE_WRITE_DEBOUNCE_MS = 150;
+// Flush a sustained burst before it holds more than one batch of edit
+// metadata or one MiB of UTF-16 insertions. Large pastes go straight through.
+const MAX_PENDING_CHANGES = 512;
+const MAX_INSERTED_UNITS = (1024 * 1024) / Uint16Array.BYTES_PER_ELEMENT;
 
 // --- Debounced editor->store content sync ----------------------------------
 // The dirty transition (clean -> first edit) writes through immediately so the
@@ -206,6 +206,7 @@ export default function MonacoEditor() {
         session: LspSession;
         model: monaco.editor.ITextModel;
         changes: LspContentChange[];
+        insertedUnits: number;
       }
     >
   >(new Map());
@@ -390,7 +391,7 @@ export default function MonacoEditor() {
         if (storeWriteTimer) clearTimeout(storeWriteTimer);
         storeWriteTimer = setTimeout(
           flushPendingStoreWrite,
-          STORE_WRITE_DEBOUNCE_MS,
+          EDIT_DEBOUNCE_MS,
         );
       }
       const session = getSession(model.getLanguageId());
@@ -398,13 +399,15 @@ export default function MonacoEditor() {
         const uri = lspUriForModel(model);
         if (!session.openDocs.has(uri)) return; // didOpen will snapshot the live model.
         const previous = pendingLspChanges.current.get(uri);
-        const changes = previous?.model === model && previous.session === session
-          ? previous.changes
-          : [];
+        const batch = previous?.model === model && previous.session === session
+          ? previous
+          : { session, model, changes: [], insertedUnits: 0 };
+        const changes: LspContentChange[] = batch.changes;
         // Full-sync servers need only a model reference. Append incremental
         // edits in Monaco order without copying the entire batch per key.
         if (supportsIncrementalSync(session)) {
           for (const change of event.changes) {
+            batch.insertedUnits += change.text.length;
             changes.push({
               range: {
                 start: {
@@ -421,18 +424,18 @@ export default function MonacoEditor() {
             });
           }
         }
-        pendingLspChanges.current.set(uri, { session, model, changes });
+        pendingLspChanges.current.set(uri, batch);
         const existing = lspChangeTimers.current.get(uri);
         if (existing) clearTimeout(existing);
         // Sustained edits or multi-cursor operations may never leave a
         // debounce gap. Bound the number of retained incremental changes.
-        if (changes.length >= 512) {
+        if (changes.length >= MAX_PENDING_CHANGES || batch.insertedUnits >= MAX_INSERTED_UNITS) {
           flushLspChange(uri);
           return;
         }
         lspChangeTimers.current.set(
           uri,
-          setTimeout(() => flushLspChange(uri), LSP_DIDCHANGE_DEBOUNCE_MS),
+          setTimeout(() => flushLspChange(uri), EDIT_DEBOUNCE_MS),
         );
       }
     });

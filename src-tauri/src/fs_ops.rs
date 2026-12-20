@@ -1725,8 +1725,7 @@ fn quarantine_owned_entry(owned: &OwnedEntry) -> std::io::Result<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    const MAX_ATTEMPTS: usize = 128;
-    for _ in 0..MAX_ATTEMPTS {
+    for _ in 0..crate::workspace_paths::TEMP_NAME_ATTEMPTS {
         let sequence = ROLLBACK_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let quarantined = parent.join(format!(
             ".lyceum-rollback.{}.{sequence}",
@@ -1999,19 +1998,7 @@ fn path_entry_exists(path: &Path) -> bool {
 /// True when an io error is a cross-filesystem rename (EXDEV on unix,
 /// ERROR_NOT_SAME_DEVICE on Windows). Such renames must fall back to copy+delete.
 fn is_cross_device(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        e.raw_os_error() == Some(18)
-    }
-    #[cfg(windows)]
-    {
-        e.raw_os_error() == Some(17)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = e;
-        false
-    }
+    e.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -2241,8 +2228,7 @@ fn copy_entry_owned(from: &Path, to: &Path) -> std::io::Result<OwnedEntry> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    const MAX_ATTEMPTS: usize = 128;
-    for _ in 0..MAX_ATTEMPTS {
+    for _ in 0..crate::workspace_paths::TEMP_NAME_ATTEMPTS {
         let sequence = COPY_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_directory =
             parent.join(format!(".lyceum-copy.{}.{sequence}", std::process::id()));
@@ -2751,6 +2737,19 @@ fn cleanup_empty_trash_ancestors(root: &Path, path: &Path) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn platform_rename_errors_only_fall_back_for_a_device_boundary() {
+        #[cfg(unix)]
+        let code = libc::EXDEV;
+        #[cfg(windows)]
+        let code = 17; // WinError.h ERROR_NOT_SAME_DEVICE
+        assert!(is_cross_device(&std::io::Error::from_raw_os_error(code)));
+        assert!(!is_cross_device(
+            &std::io::ErrorKind::PermissionDenied.into()
+        ));
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

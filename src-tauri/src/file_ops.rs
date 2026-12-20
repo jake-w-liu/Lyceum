@@ -80,7 +80,7 @@ impl FileWriteManager {
 
 /// Largest file the text editor will open. Beyond this a read is refused with a
 /// clear error instead of slurping gigabytes into the webview.
-const MAX_TEXT_FILE_SIZE: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_TEXT_FILE_SIZE: u64 = 50 * 1024 * 1024;
 
 /// Largest file `read_file_bytes` will load (PDFs can be large, but a stray
 /// multi-GB artifact must not be materialized in memory twice over IPC).
@@ -341,9 +341,8 @@ fn write_atomic_with_sequence_and_parent_sync(
     // exist as a symlink inside an untrusted workspace; `File::create` would
     // follow it and truncate its target before the final rename. Claim a fresh
     // directory entry atomically, retrying only ordinary name collisions.
-    const MAX_TEMP_ATTEMPTS: usize = 128;
     let mut claimed = None;
-    for _ in 0..MAX_TEMP_ATTEMPTS {
+    for _ in 0..crate::workspace_paths::TEMP_NAME_ATTEMPTS {
         let seq = sequence.fetch_add(1, Ordering::Relaxed);
         let suffix = format!(".lyceum-tmp.{}.{seq}", std::process::id());
         let budget = NAME_MAX.saturating_sub(1 + suffix.len()); // 1 for the leading '.'

@@ -9,6 +9,7 @@ mod app_info;
 mod file_ops;
 mod fs_ops;
 mod git;
+mod input_queue;
 mod julia;
 mod latex;
 mod lsp;
@@ -22,6 +23,8 @@ mod search;
 mod terminal;
 mod walk;
 mod window_ops;
+#[cfg(target_os = "macos")]
+mod window_recovery;
 mod workspace_paths;
 mod workspace_watch;
 
@@ -31,36 +34,33 @@ use std::sync::Mutex;
 use app_info::AppInfo;
 use tauri::{Emitter, Manager, RunEvent};
 
-/// Folders Lyceum was asked to open, e.g. via `lyceum .` or the "Open in
-/// Lyceum" service, which exec the app binary with folder paths as arguments;
-/// the single-instance plugin forwards them to the running process. Entries
-/// are keyed by the window label that should open them. Seeded with the
-/// cold-start folder for the initial window, then extended whenever the
-/// single-instance plugin forwards a second launch (keyed to the window
-/// opened for it). Each window's frontend reads its own entry once on mount,
-/// taking precedence over the restored workspace.
-///
-/// Keying by window label (not a FIFO queue) avoids a race: webviews load
-/// asynchronously, so a later-created window can call `get_launch_dir` before an
-/// earlier one — a queue would then hand it the wrong folder. The lookup is by
-/// the *calling* window's label, so each window always gets its own folder.
-struct LaunchDir {
-    dirs: Mutex<HashMap<String, String>>,
+/// A WebView can reload independently of its native window (e.g. when WebKit
+/// reclaims an inactive renderer). Only a fresh window may consult the global
+/// last folder. Current(None) means the user has an empty window.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", content = "path", rename_all = "camelCase")]
+enum WindowWorkspace {
+    Fresh,
+    Launch(String),
+    Current(Option<String>),
+}
+
+struct WindowWorkspaces {
+    windows: Mutex<HashMap<String, WindowWorkspace>>,
     /// Cold-start folder arguments beyond the first (the first goes to the
     /// initial window). Spilled to their own windows once the event loop is
     /// running and can build them (RunEvent::Ready).
     extra: Mutex<Vec<String>>,
 }
 
-impl LaunchDir {
+impl WindowWorkspaces {
     fn seeded(window_label: &str, dirs: Vec<String>) -> Self {
-        let mut map = HashMap::new();
         let mut extra = dirs.into_iter();
-        if let Some(dir) = extra.next() {
-            map.insert(window_label.to_string(), dir);
-        }
+        let first = extra
+            .next()
+            .map_or(WindowWorkspace::Fresh, WindowWorkspace::Launch);
         Self {
-            dirs: Mutex::new(map),
+            windows: Mutex::new(HashMap::from([(window_label.to_string(), first)])),
             extra: Mutex::new(extra.collect()),
         }
     }
@@ -70,16 +70,37 @@ impl LaunchDir {
         std::mem::take(&mut *self.extra.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn insert(&self, window_label: &str, dir: String) -> Result<(), String> {
-        self.dirs
-            .lock()
-            .map_err(|_| "launch directory lock poisoned".to_string())?
-            .insert(window_label.to_string(), dir);
+    fn register(&self, label: &str, dir: Option<String>) -> Result<(), String> {
+        let mut windows = self.windows.lock().map_err(|_| "workspace lock poisoned")?;
+        windows.insert(
+            label.to_string(),
+            dir.map_or(WindowWorkspace::Fresh, WindowWorkspace::Launch),
+        );
         Ok(())
     }
 
-    fn remove(&self, window_label: &str) -> Option<String> {
-        self.dirs.lock().ok()?.remove(window_label)
+    fn get(&self, label: &str) -> Result<WindowWorkspace, String> {
+        self.windows
+            .lock()
+            .map_err(|_| "workspace lock poisoned")?
+            .get(label)
+            .cloned()
+            .ok_or_else(|| "unknown workspace window".to_string())
+    }
+
+    fn remember(&self, label: &str, root: Option<String>) -> Result<(), String> {
+        let mut windows = self.windows.lock().map_err(|_| "workspace lock poisoned")?;
+        // A delayed IPC must not recreate state after native window teardown.
+        let workspace = windows.get_mut(label).ok_or("unknown workspace window")?;
+        *workspace = WindowWorkspace::Current(root);
+        Ok(())
+    }
+
+    fn remove(&self, label: &str) {
+        self.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label);
     }
 }
 
@@ -117,23 +138,7 @@ fn launch_dirs_from_args() -> Vec<String> {
 /// `None`). Shared by the single-instance argv handoff and the cold-start
 /// extra-folder drain so both delivery paths behave identically.
 fn open_window_for_launch(app: &tauri::AppHandle, dir: Option<String>) {
-    let has_launch_dir = dir.is_some();
-    let state = app.try_state::<LaunchDir>();
-    let result = window_ops::open_new_window_prepared(
-        app,
-        |label| match (dir, state.as_ref()) {
-            (Some(dir), Some(state)) => state.insert(label, dir),
-            (Some(_), None) => Err("launch directory state unavailable".to_string()),
-            (None, _) => Ok(()),
-        },
-        |label| {
-            if has_launch_dir {
-                if let Some(state) = state.as_ref() {
-                    state.remove(label);
-                }
-            }
-        },
-    );
+    let result = window_ops::open_new_window(app, dir);
     if let Err(err) = result {
         eprintln!("failed to open window for launch: {err}");
     }
@@ -170,12 +175,22 @@ fn get_app_info() -> AppInfo {
     app_info::app_info()
 }
 
-/// The folder this window was launched to open (or `null`). `window` is the
-/// calling webview, injected by Tauri; we look its label up and consume the
-/// entry so the folder opens exactly once for the window it was meant for.
+// Only the calling native window can read or update its recovery state.
 #[tauri::command]
-fn get_launch_dir(window: tauri::Window, state: tauri::State<'_, LaunchDir>) -> Option<String> {
-    state.remove(window.label())
+fn get_window_workspace(
+    window: tauri::Window,
+    state: tauri::State<'_, WindowWorkspaces>,
+) -> Result<WindowWorkspace, String> {
+    state.get(window.label())
+}
+
+#[tauri::command]
+fn remember_window_workspace(
+    window: tauri::Window,
+    state: tauri::State<'_, WindowWorkspaces>,
+    root: Option<String>,
+) -> Result<(), String> {
+    state.remember(window.label(), root)
 }
 
 #[derive(serde::Serialize)]
@@ -213,8 +228,13 @@ pub fn run() {
     // The configured initial window label is `main`. Seed its launch directory
     // before Tauri constructs the WebView, so even an immediate frontend invoke
     // cannot beat setup and observe a false `None`.
-    let initial_launch_dir = LaunchDir::seeded("main", launch_dirs_from_args());
-    tauri::Builder::default()
+    let window_workspaces = WindowWorkspaces::seeded("main", launch_dirs_from_args());
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(window_recovery::StoppedWindows::default())
+        .on_web_content_process_terminate(window_recovery::stopped);
+    builder
         // Must be the first plugin: a second launch (`lyceum .`, the Finder
         // service, or a direct binary exec) hands its argv to the already-running
         // process and exits, so macOS keeps one dock icon. We open a window per
@@ -240,7 +260,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .manage(initial_launch_dir)
+        .manage(window_workspaces)
         .manage(terminal::TerminalManager::default())
         .manage(lsp::LspManager::default())
         .manage(julia::RunManager::default())
@@ -266,8 +286,26 @@ pub fn run() {
         // guard is released; the managers are independent, so no two locks are
         // ever held at once.
         .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // Tauri defers a user close to the registered JS listener.
+                // Only bypass that listener when its renderer has stopped.
+                if window
+                    .state::<window_recovery::StoppedWindows>()
+                    .is_stopped(window.label())
+                {
+                    api.prevent_close();
+                    if let Err(error) = window.destroy() {
+                        eprintln!("Failed to close stopped window: {error}");
+                    }
+                }
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label();
+                #[cfg(target_os = "macos")]
+                window
+                    .state::<window_recovery::StoppedWindows>()
+                    .take(label);
                 teardown_window_workspace_ownership(
                     || {
                         window
@@ -292,11 +330,9 @@ pub fn run() {
                 window
                     .state::<julia::RunManager>()
                     .cancel_runs_for_window(label);
-                // Drop any unconsumed launch-dir entry for this window. Normally
-                // get_launch_dir removes it on frontend mount, but a window
-                // destroyed before its webview mounts (load failure / rapid close)
-                // would otherwise leak the entry forever (labels are never reused).
-                if let Some(state) = window.try_state::<LaunchDir>() {
+                // Keep the workspace through renderer reloads, but no longer
+                // than the lifetime of the native window.
+                if let Some(state) = window.try_state::<WindowWorkspaces>() {
                     state.remove(label);
                 }
             }
@@ -306,8 +342,19 @@ pub fn run() {
         .on_menu_event(|app, event| {
             let id = event.id().0.as_str();
             if id == "app.newWindow" {
-                if let Err(err) = window_ops::open_new_window(app) {
+                if let Err(err) = window_ops::open_new_window(app, None) {
                     eprintln!("failed to open new window: {err}");
+                }
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if id == "window.recover" {
+                if let Some(webview) = app
+                    .webview_windows()
+                    .into_values()
+                    .find(|view| view.is_focused().unwrap_or(false))
+                {
+                    window_recovery::recover(webview.as_ref());
                 }
                 return;
             }
@@ -351,7 +398,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
-            get_launch_dir,
+            get_window_workspace,
+            remember_window_workspace,
             native_window_content_inset,
             path_access::authorize_workspace_root,
             path_access::revoke_workspace_root,
@@ -374,6 +422,8 @@ pub fn run() {
             file_ops::read_file_bytes,
             file_ops::app_config_path,
             walk::list_workspace_files,
+            terminal::terminal_sessions,
+            terminal::terminal_resume,
             terminal::terminal_create,
             terminal::terminal_write,
             terminal::terminal_ack_output,
@@ -437,7 +487,7 @@ pub fn run() {
                 // initial window). Windows can only be built once the event
                 // loop is running, so these spill to their own windows here.
                 RunEvent::Ready => {
-                    if let Some(state) = app.try_state::<LaunchDir>() {
+                    if let Some(state) = app.try_state::<WindowWorkspaces>() {
                         for dir in state.take_extra() {
                             open_window_for_launch(app, Some(dir));
                         }
@@ -447,12 +497,10 @@ pub fn run() {
                 RunEvent::Reopen {
                     has_visible_windows: false,
                     ..
-                } => {
-                    // Dock-icon click must never move focus between windows:
-                    // macOS activation already brings the key window forward,
-                    // and Cmd+` remains the explicit window switcher. Only
-                    // open a window when none are visible.
-                    if let Err(err) = window_ops::open_new_window(app).map(|_| ()) {
+                } if app.webview_windows().is_empty() => {
+                    // Minimized and hidden windows still belong to the user.
+                    // Dock activation must not duplicate their workspace.
+                    if let Err(err) = window_ops::open_new_window(app, None).map(|_| ()) {
                         eprintln!("failed to handle app reopen: {err}");
                     }
                 }
@@ -464,7 +512,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        destroyed_window_was_last, dir_args_from, teardown_window_workspace_ownership, LaunchDir,
+        destroyed_window_was_last, dir_args_from, teardown_window_workspace_ownership,
+        WindowWorkspace, WindowWorkspaces,
     };
     use std::cell::RefCell;
 
@@ -525,15 +574,17 @@ mod tests {
 
     #[test]
     fn cold_start_launch_directory_is_available_before_window_setup() {
-        let launch_dirs = LaunchDir::seeded("main", vec!["/workspace".to_string()]);
+        let launch_dirs = WindowWorkspaces::seeded("main", vec!["/workspace".to_string()]);
 
-        assert_eq!(launch_dirs.remove("main").as_deref(), Some("/workspace"));
-        assert_eq!(launch_dirs.remove("main"), None);
+        assert_eq!(
+            launch_dirs.get("main").unwrap(),
+            WindowWorkspace::Launch("/workspace".into())
+        );
     }
 
     #[test]
     fn cold_start_extra_directories_wait_for_ready_drain() {
-        let launch_dirs = LaunchDir::seeded(
+        let launch_dirs = WindowWorkspaces::seeded(
             "main",
             vec![
                 "/first".to_string(),
@@ -542,20 +593,66 @@ mod tests {
             ],
         );
 
-        assert_eq!(launch_dirs.remove("main").as_deref(), Some("/first"));
+        assert_eq!(
+            launch_dirs.get("main").unwrap(),
+            WindowWorkspace::Launch("/first".into())
+        );
         assert_eq!(launch_dirs.take_extra(), ["/second", "/third"]);
         assert!(launch_dirs.take_extra().is_empty());
     }
 
     #[test]
-    fn second_instance_launch_directory_is_keyed_before_consumption() {
-        let launch_dirs = LaunchDir::seeded("main", Vec::new());
-        launch_dirs
-            .insert("main7", "/second".to_string())
-            .expect("insert launch directory");
+    fn renderer_reloads_preserve_each_window_until_native_teardown() {
+        let state = WindowWorkspaces::seeded("main", vec![]);
+        state.register("main7", Some("/book".into())).unwrap();
+        state.register("main8", None).unwrap();
+        assert_eq!(state.get("main").unwrap(), WindowWorkspace::Fresh);
+        assert_eq!(state.get("main8").unwrap(), WindowWorkspace::Fresh);
+        for _ in 0..2 {
+            assert_eq!(
+                state.get("main7").unwrap(),
+                WindowWorkspace::Launch("/book".into())
+            );
+        }
 
-        assert_eq!(launch_dirs.remove("main7").as_deref(), Some("/second"));
-        assert_eq!(launch_dirs.remove("main"), None);
+        state.remember("main7", Some("/changed".into())).unwrap();
+        state.remember("main", Some("/other".into())).unwrap();
+        state.remember("main8", None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                state.get("main7").unwrap(),
+                WindowWorkspace::Current(Some("/changed".into()))
+            );
+            assert_eq!(state.get("main8").unwrap(), WindowWorkspace::Current(None));
+        }
+        state.remove("main7");
+        assert!(state.remember("main7", Some("/stale".into())).is_err());
+        assert!(state.get("main7").is_err());
+        assert_eq!(
+            state.get("main").unwrap(),
+            WindowWorkspace::Current(Some("/other".into()))
+        );
+    }
+
+    #[test]
+    fn empty_window_recovery_is_distinct_from_first_launch_on_the_wire() {
+        for (workspace, expected) in [
+            (WindowWorkspace::Fresh, serde_json::json!({"kind":"fresh"})),
+            (
+                WindowWorkspace::Launch("/book".into()),
+                serde_json::json!({"kind":"launch","path":"/book"}),
+            ),
+            (
+                WindowWorkspace::Current(None),
+                serde_json::json!({"kind":"current","path":null}),
+            ),
+            (
+                WindowWorkspace::Current(Some("/book".into())),
+                serde_json::json!({"kind":"current","path":"/book"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(workspace).unwrap(), expected);
+        }
     }
 
     #[test]

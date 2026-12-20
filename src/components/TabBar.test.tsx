@@ -285,6 +285,22 @@ describe("TabBar", () => {
     expect(list.scrollLeft).toBe(145);
   });
 
+  it("hides the thumb immediately on native scrollend and cancels its fallback", () => {
+    vi.useFakeTimers();
+    try {
+      const { list, container } = overflowingTabs();
+      const thumb = container.querySelector(".tab-scroll-thumb")!;
+      const timers = vi.getTimerCount();
+      fireEvent.scroll(list);
+      expect(thumb).toHaveAttribute("data-scrolling");
+      fireEvent(list, new Event("scrollend"));
+      expect(thumb).not.toHaveAttribute("data-scrolling");
+      expect(vi.getTimerCount()).toBe(timers);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides the thumb after the last scroll even while hovered, and releases its timer", () => {
     vi.useFakeTimers();
     try {

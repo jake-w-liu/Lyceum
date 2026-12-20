@@ -65,6 +65,12 @@ export const DEFAULT_SETTINGS: Settings = {
   zoomLevel: 0,
 };
 
+// Persisted layout units and input ranges follow docs/SETTINGS_SCHEMA.md.
+// The line box may be twice the largest supported font.
+const MIN_FONT_PX = 8;
+const MAX_FONT_PX = 40;
+const MAX_LINE_PX = 2 * MAX_FONT_PX;
+const MAX_TAB_SPACES = 8;
 const THEMES: ThemeId[] = ["dark", "light", "hc"];
 const WORD_WRAPS: WordWrap[] = ["off", "on"];
 const TERMINAL_CWD_BEHAVIORS: TerminalCwdBehavior[] = [
@@ -78,8 +84,8 @@ function clamp(value: number, min: number, max: number): number {
 
 function normalizeLineHeight(value: number, fontSize: number): number {
   if (value <= 0) return 0;
-  if (value < 8) return clamp(Math.round(fontSize * value), 8, 80);
-  return clamp(value, 8, 80);
+  if (value < MIN_FONT_PX) return clamp(Math.round(fontSize * value), MIN_FONT_PX, MAX_LINE_PX);
+  return clamp(value, MIN_FONT_PX, MAX_LINE_PX);
 }
 
 function mergeRuntimePaths(value: unknown): RuntimePaths {
@@ -161,8 +167,8 @@ export function mergeSettings(partial: unknown): Settings {
     out.zoomLevel = p.zoomLevel;
   }
 
-  out.fontSize = clamp(out.fontSize, 8, 40);
-  out.tabSize = clamp(out.tabSize, 1, 8);
+  out.fontSize = clamp(out.fontSize, MIN_FONT_PX, MAX_FONT_PX);
+  out.tabSize = clamp(out.tabSize, 1, MAX_TAB_SPACES);
   out.lineHeight = normalizeLineHeight(out.lineHeight, out.fontSize);
   out.zoomLevel = clamp(Math.round(out.zoomLevel), ZOOM_LEVEL_MIN, ZOOM_LEVEL_MAX);
   out.version = DEFAULT_SETTINGS.version;

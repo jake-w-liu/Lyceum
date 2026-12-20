@@ -17,6 +17,9 @@ import { useThemeStore } from "../state/themeStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { parseUserKeybindings, useKeymapStore } from "../state/keymapStore";
 
+// Coalesce slider and resize events before writing either preferences file.
+// Closing a window bypasses this interval and awaits both writes.
+const CONFIG_WRITE_DEBOUNCE_MS = 400;
 const SETTINGS_FILE = "settings.json";
 const WORKSPACE_FILE = "workspace.json";
 const LAYOUT_FILE = "layout.json";
@@ -305,64 +308,72 @@ async function restoredWorkspacePath(): Promise<string | null> {
   return null;
 }
 
-export async function restoreWorkspace(): Promise<void> {
-  const root = await restoredWorkspacePath();
-  if (root) useWorkspaceStore.getState().openWorkspace(root);
-}
+type WindowWorkspace =
+  | { kind: "fresh" }
+  | { kind: "launch"; path: string }
+  | { kind: "current"; path: string | null };
 
-/**
- * If launched with a folder argument (`lyceum /path`, or Finder's "Open in
- * Lyceum" — both exec the app binary with the folder in argv), open it as the
- * workspace — overriding any restored workspace.
- * No-op for a plain launch or outside Tauri.
- */
-async function launchDirPath(): Promise<string | null> {
-  try {
-    const dir = await invoke<string | null>("get_launch_dir");
-    if (typeof dir === "string" && dir.length > 0) {
-      // Rust canonicalizes launch arguments before publishing them.
-      return dir;
-    }
-  } catch {
-    // not in Tauri, or no launch dir
-  }
-  return null;
-}
-
-export async function openLaunchDir(): Promise<void> {
-  const dir = await launchDirPath();
-  if (dir) useWorkspaceStore.getState().openWorkspace(dir);
-}
-
-/**
- * Resolve startup workspace state once. A launch argument wins over persistence,
- * but any folder the user explicitly opens/closes while I/O is pending wins over
- * both. `rootPath` alone is insufficient as a guard because open-then-close
- * returns it to null; `rootChangeSeq` records that user intent.
- */
 let workspaceInitialization: Promise<void> | null = null;
+let replayingWorkspace = false;
+let windowSaveTail: Promise<void> | null = null;
+
+// Send the window snapshot independently of disk writes. A stalled write to
+// workspace.json must not delay recovery of the current folder.
+function rememberWindowWorkspace(root: string | null): Promise<void> {
+  if (!isTauriRuntimeAvailable()) return Promise.resolve();
+  const update = async () => {
+    try {
+      await invoke("remember_window_workspace", { root });
+    } catch (error) {
+      logPersistenceError("Failed to remember this window's folder", error);
+    }
+  };
+  const next = windowSaveTail ? windowSaveTail.then(update) : update();
+  windowSaveTail = next;
+  void next.finally(() => {
+    if (windowSaveTail === next) windowSaveTail = null;
+  });
+  return next;
+}
 
 async function doInitializeWorkspace(expectedSeq: number): Promise<void> {
-  const launchDir = await launchDirPath();
-  let state = useWorkspaceStore.getState();
-  if (state.rootChangeSeq !== expectedSeq) return;
-  if (launchDir) {
-    state.openWorkspace(launchDir);
+  let workspace: WindowWorkspace;
+  try {
+    workspace = await invoke<WindowWorkspace>("get_window_workspace");
+  } catch (error) {
+    // Without a verified fresh window, never substitute another window's root.
+    logPersistenceError("Failed to read this window's folder", error);
     return;
   }
-  const restored = await restoredWorkspacePath();
-  state = useWorkspaceStore.getState();
-  if (restored && state.rootChangeSeq === expectedSeq) {
-    state.openWorkspace(restored);
+  if (useWorkspaceStore.getState().rootChangeSeq !== expectedSeq) return;
+  if (workspace.kind === "launch") {
+    // An explicit Finder/CLI launch counts as opening a new folder.
+    useWorkspaceStore.getState().openWorkspace(workspace.path);
+    return;
   }
+  const root = workspace.kind === "fresh"
+    ? await restoredWorkspacePath()
+    : workspace.path;
+  const state = useWorkspaceStore.getState();
+  // Open-then-close returns to null, so rootPath alone cannot guard late I/O.
+  if (state.rootChangeSeq !== expectedSeq) return;
+  if (root) {
+    // Replaying this window must not make it the most recently opened folder.
+    replayingWorkspace = true;
+    try {
+      state.openWorkspace(root);
+    } finally {
+      replayingWorkspace = false;
+    }
+  }
+  if (workspace.kind === "fresh") await rememberWindowWorkspace(root);
 }
 
 export function initializeWorkspace(
   expectedSeq = useWorkspaceStore.getState().rootChangeSeq,
 ): Promise<void> {
   // React StrictMode mounts effects twice in development. Share one startup
-  // operation so concurrent mounts cannot race a consumed launch directory
-  // against persisted-workspace restore.
+  // operation so concurrent mounts cannot race workspace restoration.
   workspaceInitialization ??= doInitializeWorkspace(expectedSeq);
   return workspaceInitialization;
 }
@@ -380,6 +391,7 @@ export function resetSettingsPersistenceForTests(): void {
   settingsSaveTail = null;
   layoutSaveTail = null;
   workspaceSaveTail = null;
+  windowSaveTail = null;
   for (const unsubscribe of persistenceUnsubscribes) unsubscribe();
   persistenceUnsubscribes = [];
   persistenceInitialized = false;
@@ -408,6 +420,7 @@ export async function flushSettingsPersistence(): Promise<void> {
     settingsSaveTail ?? Promise.resolve(),
     layoutSaveTail ?? Promise.resolve(),
     workspaceSaveTail ?? Promise.resolve(),
+    windowSaveTail ?? Promise.resolve(),
   ]);
 }
 
@@ -425,7 +438,7 @@ export function initSettingsPersistence(): void {
     saveTimer = setTimeout(() => {
       saveTimer = null;
       void saveSettings();
-    }, 400);
+    }, CONFIG_WRITE_DEBOUNCE_MS);
   }));
   // Subscribe layout persistence BEFORE loading, so a layout change made during
   // loadLayout's async round-trip is recorded and persisted (not lost). The
@@ -449,7 +462,7 @@ export function initSettingsPersistence(): void {
     layoutSaveTimer = setTimeout(() => {
       layoutSaveTimer = null;
       void saveLayout();
-    }, 400);
+    }, CONFIG_WRITE_DEBOUNCE_MS);
   }));
   void loadLayout();
   // Theme changed via the palette → reflect into settings (which persists it).
@@ -460,6 +473,7 @@ export function initSettingsPersistence(): void {
   }));
   // Persist the opened folder for restore-on-startup.
   const persistRoot = (root: string | null) => {
+    void rememberWindowWorkspace(root);
     // Include asynchronous config-path resolution in the ordering and the
     // native close flush, just like writes of settings and layout.
     const next = workspaceSaveTail
@@ -473,8 +487,14 @@ export function initSettingsPersistence(): void {
   // An explicit open or close can precede subscription during settings I/O.
   const workspace = useWorkspaceStore.getState();
   if (workspace.rootChangeSeq > 0) persistRoot(workspace.rootPath);
-  persistenceUnsubscribes.push(useWorkspaceStore.subscribe((s, prev) => {
-    if (s.rootPath !== prev.rootPath) persistRoot(s.rootPath);
+  let acceptedRoot = workspace.rootPath;
+  persistenceUnsubscribes.push(useWorkspaceStore.subscribe(() => {
+    // The dirty-document guard runs first. Its synchronous rollback generates
+    // nested notifications, both of which have the same accepted root.
+    const { rootPath } = useWorkspaceStore.getState();
+    if (rootPath === acceptedRoot) return;
+    acceptedRoot = rootPath;
+    if (!replayingWorkspace) persistRoot(rootPath);
   }));
   // Flush a pending debounced save when the window is closing, so a settings
   // change made within the debounce window isn't lost on quit.

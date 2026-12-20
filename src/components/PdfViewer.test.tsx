@@ -153,6 +153,29 @@ afterEach(() => {
 });
 
 describe("PdfViewer", () => {
+  it("releases page surfaces while hidden and redraws without reopening the PDF", async () => {
+    mockPdfDocument(2);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    try {
+      const { container } = render(<PdfViewer path="/w/paper.pdf" />);
+      await waitFor(() => expect(pdfMocks.pageRender).toHaveBeenCalled());
+      const canvas = container.querySelector("canvas")!;
+      expect(canvas.width).toBeGreaterThan(0);
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event("visibilitychange"));
+      expect(canvas.width).toBe(0);
+      expect(canvas.height).toBe(0);
+      expect(container.querySelector("canvas")).toBeNull();
+      expect(pdfMocks.pageCleanup).toHaveBeenCalled();
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      await waitFor(() => expect(container.querySelector("canvas")?.width).toBeGreaterThan(0));
+      expect(ipcMocks.readFileBytes).toHaveBeenCalledTimes(1);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
   it("renders every page of a multi-page document in one continuous scroll", async () => {
     mockPdfDocument(3);
 

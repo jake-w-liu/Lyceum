@@ -3,6 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const LYCEUM_TRASH_DIR: &str = ".lyceum-trash";
+
+/// Shared collision budget for exclusive temporary names. Permit stale names
+/// from earlier processes but bound filesystem calls in a contested directory.
+pub(crate) const TEMP_NAME_ATTEMPTS: usize = 128;
 /// High-churn dependency/build trees excluded from recursive indexing and
 /// background filesystem refreshes. Keep this vocabulary shared so quick-open,
 /// search, Git discovery, and the native watcher cannot drift apart.
@@ -237,12 +241,11 @@ fn directory_is_case_sensitive_with_hook(
     root: &Path,
     mut after_probe: impl FnMut(&Path),
 ) -> std::io::Result<bool> {
-    const MAX_ATTEMPTS: usize = 128;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    for _ in 0..MAX_ATTEMPTS {
+    for _ in 0..TEMP_NAME_ATTEMPTS {
         let sequence = CASE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let lower_name = format!(
             ".lyceum-case-probe-{}-{nanos}-{sequence}",

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { EditorArea } from "./EditorArea";
 import { initialEditorData, useEditorStore } from "../state/editorStore";
@@ -43,6 +43,38 @@ describe("EditorArea", () => {
     useEditorStore.setState(initialEditorData, false);
     useLayoutStore.setState(initialLayoutData, false);
     clearCaretMock();
+  });
+
+  it("fits the welcome hints to their rendered width and stops observing on unmount", () => {
+    let measure!: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: () => void) { measure = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const view = render(<EditorArea />);
+      const area = screen.getByLabelText("Editor");
+      const title = screen.getByText("Lyceum");
+      const welcome = title.closest(".editor-welcome")!;
+      const bounds = (width: number) => new DOMRect(0, 0, width, 100);
+      const available = vi.spyOn(area, "getBoundingClientRect").mockReturnValue(bounds(240));
+      const required = vi.spyOn(welcome, "getBoundingClientRect").mockReturnValue(bounds(240));
+      act(measure);
+      expect(title).toBeVisible();
+      required.mockReturnValue(bounds(241));
+      act(measure);
+      expect(title).not.toBeVisible();
+      available.mockReturnValue(bounds(241));
+      act(measure);
+      expect(title).toBeVisible();
+      view.unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
   });
 
   it("renders a sandboxed HTML preview overlay for active HTML documents", async () => {

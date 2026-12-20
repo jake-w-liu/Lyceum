@@ -18,8 +18,11 @@ use crate::workspace_paths::{
 
 /// Files larger than this are skipped, so a single huge file (a multi-GB log or
 /// dataset that happens to be valid UTF-8) cannot be slurped wholesale into a
-/// heap String. Mirrors the bound `lsp.rs` places on a single message.
+/// heap String. This bounds the file buffer for each concurrent search.
 const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
+// Bound each response to two MB of snippets, plus paths and match metadata.
+const SNIPPET_BUDGET_BYTES: usize = 2_000_000;
+const MAX_SEARCH_RESULTS: usize = SNIPPET_BUDGET_BYTES / MAX_LINE_SNIPPET;
 
 /// Canonicalize final sigma as in PDF find. Per-character folding also keeps
 /// expansions (İ -> i + combining dot) independent of surrounding letters.
@@ -297,7 +300,7 @@ pub fn search_workspace(
     query: String,
 ) -> Result<Vec<SearchMatch>, String> {
     let root = path_access::ensure_existing_dir_allowed(&app, &window, &access, Path::new(&root))?;
-    search_in_dir(&root, &query, 1000)
+    search_in_dir(&root, &query, MAX_SEARCH_RESULTS)
 }
 
 #[cfg(test)]

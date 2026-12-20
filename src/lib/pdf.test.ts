@@ -14,6 +14,14 @@ import {
 } from "./pdf";
 
 describe("clampZoom", () => {
+  it("keeps invalid numeric input out of PDF navigation and rendering", () => {
+    expect(clampZoom(NaN)).toBe(1);
+    expect(zoomFromWheel(2, NaN)).toBe(2);
+    expect(clampPage(NaN, 10)).toBe(1);
+    expect(clampPage(3, NaN)).toBe(1);
+    expect(clampPage(4, 3.5)).toBe(3);
+  });
+
   it("clamps below the lower bound", () => {
     expect(clampZoom(0.1)).toBe(ZOOM_MIN);
   });
@@ -48,6 +56,11 @@ describe("zoomOut", () => {
 });
 
 describe("zoomFromWheel", () => {
+  it("keeps wheel and toolbar steps consistent in both directions", () => {
+    expect(zoomFromWheel(1, -100)).toBeCloseTo(zoomIn(1));
+    expect(zoomFromWheel(1, 100)).toBeCloseTo(zoomOut(1));
+  });
+
   it("zooms in for negative wheel delta", () => {
     expect(zoomFromWheel(1, -100)).toBeGreaterThan(1);
   });

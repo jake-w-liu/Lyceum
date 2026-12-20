@@ -8,6 +8,8 @@ export interface TerminalSession {
   id: string;
   title: string;
   cwd: string | null;
+  /** Existing native session after a renderer loss. Never rerun its startup command. */
+  resumeId?: string;
   /** Current backend PTY id for the mounted view, null while not ready. */
   backendPtyId: string | null;
   /** Optional command written to the PTY once it starts (e.g. a Julia REPL). */
@@ -28,6 +30,7 @@ export interface TerminalData {
 export interface TerminalActions {
   /** Create a terminal session; returns its new id and makes it active. */
   createTerminal: (cwd?: string | null, opts?: CreateTerminalOptions) => string;
+  recoverTerminals: (ids: string[]) => void;
   closeTerminal: (id: string) => void;
   setActive: (id: string) => void;
   renameTerminal: (id: string, title: string) => void;
@@ -65,6 +68,26 @@ export const useTerminalStore = create<TerminalState>()((set, get) => ({
     }));
     return id;
   },
+
+  recoverTerminals: (ids) =>
+    set((s) => {
+      const existing = new Set(s.terminals.map((t) => t.resumeId ?? t.backendPtyId));
+      const terminals = [...s.terminals];
+      let nextSeq = s.nextSeq;
+      for (const resumeId of ids) {
+        if (existing.has(resumeId)) continue;
+        existing.add(resumeId);
+        terminals.push({
+          id: `term-${nextSeq}`,
+          title: `Recovered terminal ${nextSeq}`,
+          cwd: null,
+          backendPtyId: null,
+          resumeId,
+        });
+        nextSeq += 1;
+      }
+      return { terminals, nextSeq, activeId: s.activeId ?? terminals[0]?.id ?? null };
+    }),
 
   closeTerminal: (id) =>
     set((s) => {

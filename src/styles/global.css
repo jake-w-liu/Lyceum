@@ -533,7 +533,7 @@ kbd {
      content. */
   min-width: 0;
   /* Clip any content (Monaco, previews) that can't shrink with the column. The
-     welcome screen is removed in JS when too narrow (see EditorArea). */
+     welcome screen is hidden when too narrow (see EditorArea). */
   overflow: hidden;
   background: var(--bg);
 }
@@ -824,6 +824,8 @@ kbd {
 
 .editor-welcome {
   flex: 1 1 auto;
+  align-self: center;
+  width: max-content;
   display: flex;
   flex-direction: column;
   align-items: center;

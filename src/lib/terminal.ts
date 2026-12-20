@@ -1,6 +1,6 @@
 // Frontend bridge to the Rust PTY backend (M5). Thin wrappers over the
 // terminal_* commands plus typed listeners for the per-session output/exit
-// events. Output is delivered as raw bytes (number[] -> Uint8Array) so multibyte
+// events. Output is delivered as raw bytes (base64 -> Uint8Array) so multibyte
 // UTF-8 split across reads is handled by xterm, not by us.
 
 import { invoke } from "@tauri-apps/api/core";
@@ -12,6 +12,15 @@ export interface CreatePtyOptions {
   cwd?: string | null;
   cols: number;
   rows: number;
+}
+
+/** Only a renderer reload can leave live shells without a corresponding UI. */
+export function livePtys(): Promise<string[]> {
+  return invoke<string[]>("terminal_sessions");
+}
+
+export function resumePty(id: string): Promise<void> {
+  return invoke<void>("terminal_resume", { id });
 }
 
 export async function createPty(id: string, opts: CreatePtyOptions): Promise<void> {

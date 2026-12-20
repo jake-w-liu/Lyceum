@@ -20,6 +20,24 @@ beforeEach(() => {
 });
 
 describe("TerminalPanel", () => {
+  it("adopts the previous shell without creating a second one after reload", async () => {
+    const invoke = vi.fn(async (_cmd: string) => ["native-id"]);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    try {
+      render(<TerminalPanel />);
+      expect(getTerminalCount()).toBe(0);
+      expect(await screen.findByRole("tab", { name: "Recovered terminal 1" })).toBeInTheDocument();
+      expect(getTerminalCount()).toBe(1);
+      expect(useTerminalStore.getState().terminals[0].resumeId).toBe("native-id");
+      expect(invoke.mock.calls[0]?.[0]).toBe("terminal_sessions");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    function getTerminalCount() {
+      return useTerminalStore.getState().terminals.length;
+    }
+  });
+
   it("auto-creates a terminal on mount", () => {
     render(<TerminalPanel />);
     expect(useTerminalStore.getState().terminals).toHaveLength(1);

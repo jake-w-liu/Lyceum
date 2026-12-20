@@ -26,16 +26,16 @@ const PTY_READ_BYTES: usize = 4096;
 /// At most this many raw PTY chunks may wait for the event-emitter thread.
 /// Reader chunks are 4 KiB, so the queue retains at most roughly 256 KiB per
 /// terminal before applying backpressure to the PTY (plus one in-flight batch).
-const OUTPUT_QUEUE_CAPACITY: usize = 64;
+const OUTPUT_QUEUE_CAPACITY: usize = crate::output_flow::STREAM_BUFFER_BYTES / PTY_READ_BYTES;
 
 /// Largest payload the emitter thread will coalesce into one Tauri event.
-const MAX_OUTPUT_BATCH: usize = 32 * 1024;
+const MAX_OUTPUT_BATCH: usize = crate::output_flow::STREAM_BATCH_BYTES;
 /// How long the emitter waits for more output before flushing a partial batch.
 const MAX_OUTPUT_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 /// Maximum terminal data events emitted but not yet parsed by xterm. Together
 /// with `MAX_OUTPUT_BATCH`, this bounds the WebView/event/xterm backlog to about
 /// 256 KiB per terminal; the reader's bounded queue adds another ~256 KiB.
-const MAX_IN_FLIGHT_OUTPUT_EVENTS: usize = 8;
+const MAX_IN_FLIGHT_OUTPUT_EVENTS: usize = crate::output_flow::STREAM_BATCH_SLOTS;
 
 fn terminal_output_channel() -> (
     std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -48,6 +48,14 @@ fn terminal_output_channel() -> (
 struct OutputFlowState {
     in_flight: usize,
     cancelled: bool,
+    detached: bool,
+    reader_finished: bool,
+}
+
+impl OutputFlowState {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled || (self.detached && self.reader_finished)
+    }
 }
 
 #[derive(Default)]
@@ -62,13 +70,15 @@ impl OutputFlow {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !state.cancelled && state.in_flight >= MAX_IN_FLIGHT_OUTPUT_EVENTS {
+        while !state.is_cancelled()
+            && (state.detached || state.in_flight >= MAX_IN_FLIGHT_OUTPUT_EVENTS)
+        {
             state = self
                 .ready
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if state.cancelled {
+        if state.is_cancelled() {
             return false;
         }
         state.in_flight += 1;
@@ -81,6 +91,43 @@ impl OutputFlow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(count);
+        self.ready.notify_all();
+    }
+
+    // A stopped renderer has no listeners. Keep the bounded backlog in the
+    // native queue and let the PTY exert backpressure until listeners return.
+    #[cfg(any(target_os = "macos", test))]
+    fn detach(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.detached = true;
+        self.ready.notify_all();
+    }
+
+    fn resume(&self) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_cancelled() {
+            return Err("terminal output disconnected".into());
+        }
+        state.detached = false;
+        state.in_flight = 0;
+        self.ready.notify_all();
+        Ok(())
+    }
+
+    // At EOF the session leaves the live list, so a detached emitter will
+    // never be resumed. A connected client must still receive the tail.
+    fn reader_finished(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reader_finished = true;
         self.ready.notify_all();
     }
 
@@ -97,31 +144,24 @@ impl OutputFlow {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancelled
+            .is_cancelled()
     }
 }
 
-/// At most this many pending writes may queue for a session's writer thread.
-/// One entry is one `terminal_write` (a keystroke, or a whole paste however
-/// large), so this only fills when a wedged child has ignored a thousand
-/// separate inputs.
+/// Allow bursts of keystrokes but bound the retained paste data separately.
+/// One entire editor-sized paste may occupy the queue, never 1024 such pastes.
 const INPUT_QUEUE_CAPACITY: usize = 1024;
+const INPUT_BYTE_BUDGET: usize = crate::file_ops::MAX_TEXT_FILE_SIZE as usize;
+type TerminalInput = crate::input_queue::Sender<Vec<u8>>;
+type QueuedInput = crate::input_queue::Queued<Vec<u8>>;
 
-fn terminal_input_channel() -> (
-    std::sync::mpsc::SyncSender<Vec<u8>>,
-    std::sync::mpsc::Receiver<Vec<u8>>,
-) {
-    std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY)
+fn terminal_input_channel() -> (TerminalInput, std::sync::mpsc::Receiver<QueuedInput>) {
+    crate::input_queue::channel(INPUT_QUEUE_CAPACITY, INPUT_BYTE_BUDGET)
 }
 
-fn enqueue_terminal_input(
-    input: &std::sync::mpsc::SyncSender<Vec<u8>>,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    input.try_send(bytes).map_err(|error| match error {
-        std::sync::mpsc::TrySendError::Full(_) => "terminal input queue full".to_string(),
-        std::sync::mpsc::TrySendError::Disconnected(_) => "terminal input closed".to_string(),
-    })
+fn enqueue_terminal_input(input: &TerminalInput, bytes: Vec<u8>) -> Result<(), String> {
+    let capacity = bytes.capacity();
+    input.enqueue(bytes, capacity, "terminal")
 }
 
 /// Own the PTY writer on a dedicated thread and drain the input queue in order.
@@ -129,13 +169,13 @@ fn enqueue_terminal_input(
 /// write fails because the shell is gone.
 fn spawn_terminal_writer(
     mut writer: Box<dyn Write + Send>,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: std::sync::mpsc::Receiver<QueuedInput>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("lyceum-terminal-write".to_string())
         .spawn(move || {
             while let Ok(bytes) = rx.recv() {
-                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                if writer.write_all(&bytes.body).is_err() || writer.flush().is_err() {
                     break;
                 }
             }
@@ -187,7 +227,7 @@ struct Session {
     // the user pastes) blocked the whole window until it finished. A single
     // consumer also keeps writes in arrival order, which a threadpool command
     // would not.
-    input: std::sync::mpsc::SyncSender<Vec<u8>>,
+    input: TerminalInput,
     // The child handle lives in the session (not the reader thread) so whoever
     // wins the gen-guarded map removal — the reader on EOF, OR a closer — owns
     // the reap. All kills go through this one owned handle (child.kill() escalates
@@ -211,6 +251,20 @@ pub struct TerminalManager {
 }
 
 impl TerminalManager {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn detach_window(&self, label: &str) {
+        let prefix = format!("{label}:");
+        let flows = self
+            .output_flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, flow) in flows.iter() {
+            if key.starts_with(&prefix) {
+                flow.detach();
+            }
+        }
+    }
+
     /// Kill every running terminal session. Called on app exit so no shell
     /// subprocess is orphaned when Lyceum quits.
     pub fn shutdown_all(&self) {
@@ -349,6 +403,56 @@ fn normalize_terminal_input(data: String) -> Vec<u8> {
     data.into_bytes()
 }
 
+/// A renderer can disappear while its terminal children keep running. Expose
+/// only this native window's live sessions, in the order they were created.
+#[tauri::command]
+pub fn terminal_sessions(window: tauri::Window, state: State<TerminalManager>) -> Vec<String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    session_ids(
+        window.label(),
+        sessions
+            .iter()
+            .map(|(key, session)| (key.as_str(), session.gen)),
+    )
+}
+
+fn session_ids<'a>(label: &str, sessions: impl Iterator<Item = (&'a str, u64)>) -> Vec<String> {
+    let prefix = format!("{label}:");
+    let mut ids: Vec<_> = sessions
+        .filter_map(|(key, gen)| key.strip_prefix(&prefix).map(|id| (gen, id)))
+        .collect();
+    ids.sort_unstable();
+    ids.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+/// Reattach only after the new renderer has installed its listeners. Events
+/// delivered to the discarded JavaScript context can never be acknowledged.
+#[tauri::command]
+pub fn terminal_resume(
+    window: tauri::Window,
+    state: State<TerminalManager>,
+    id: String,
+) -> Result<(), String> {
+    let key = session_key(&window, &id);
+    if !state
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&key)
+    {
+        return Err("terminal exited before recovery".into());
+    }
+    let flows = state
+        .output_flows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let flow = flows.get(&key).ok_or("terminal output disconnected")?;
+    flow.resume()
+}
+
 /// Spawn a new PTY session running a shell, streaming its output to the frontend.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri command signature mirrors the IPC payload.
@@ -468,6 +572,7 @@ pub fn terminal_create(
     let (tx, rx) = terminal_output_channel();
     let app_for_reader = app.clone();
     let key_for_reader = key.clone();
+    let flow_for_reader = output_flow.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; PTY_READ_BYTES];
         loop {
@@ -481,6 +586,7 @@ pub fn terminal_create(
                 Err(_) => break,
             }
         }
+        flow_for_reader.reader_finished();
         drop(tx);
         // The shell hit EOF, so it is exiting. Reclaim our session from the map —
         // but ONLY if our generation still owns the entry. The child lives IN the
@@ -703,7 +809,7 @@ mod tests {
 
     #[derive(Debug)]
     struct WriterChannelAwareChild {
-        input: Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+        input: Mutex<std::sync::mpsc::Receiver<QueuedInput>>,
         writer_channel_closed_before_wait: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -816,6 +922,16 @@ mod tests {
     }
 
     #[test]
+    fn recovery_lists_only_live_sessions_in_the_same_window_in_creation_order() {
+        let entries = [("main1:other", 1), ("main:second", 3), ("main:first", 2)];
+        assert_eq!(
+            session_ids("main", entries.into_iter()),
+            ["first", "second"]
+        );
+        assert!(session_ids("main2", entries.into_iter()).is_empty());
+    }
+
+    #[test]
     fn terminal_output_queue_is_strictly_bounded() {
         let (sender, _receiver) = terminal_output_channel();
         for _ in 0..OUTPUT_QUEUE_CAPACITY {
@@ -825,6 +941,49 @@ mod tests {
             sender.try_send(vec![0; 4096]),
             Err(std::sync::mpsc::TrySendError::Full(_))
         ));
+    }
+
+    #[test]
+    fn renderer_loss_holds_output_until_the_same_window_reattaches() {
+        let manager = TerminalManager::default();
+        let lost = Arc::new(OutputFlow::default());
+        let live = Arc::new(OutputFlow::default());
+        manager.output_flows.lock().unwrap().extend([
+            ("main:term".into(), lost.clone()),
+            ("main1:term".into(), live.clone()),
+        ]);
+        assert!(lost.reserve());
+        manager.detach_window("main");
+        assert!(!live.state.lock().unwrap().detached);
+        assert!(lost.state.lock().unwrap().detached);
+        let flow = lost.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let emitter = std::thread::spawn(move || send.send(flow.reserve()).unwrap());
+        assert!(matches!(
+            receive.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        lost.resume().unwrap();
+        assert!(receive
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap());
+        emitter.join().unwrap();
+        assert_eq!(lost.state.lock().unwrap().in_flight, 1);
+    }
+
+    #[test]
+    fn detached_emitter_cannot_outlive_its_reader_in_either_order() {
+        let flow = OutputFlow::default();
+        flow.detach();
+        flow.reader_finished();
+        assert!(flow.is_cancelled());
+        assert!(flow.resume().is_err());
+        let flow = OutputFlow::default();
+        flow.reader_finished();
+        assert!(flow.reserve(), "connected client may drain the last batch");
+        flow.detach();
+        assert!(flow.is_cancelled());
+        assert!(!flow.reserve());
     }
 
     #[test]
@@ -871,12 +1030,27 @@ mod tests {
     fn terminal_input_queue_is_strictly_bounded() {
         let (sender, _receiver) = terminal_input_channel();
         for _ in 0..INPUT_QUEUE_CAPACITY {
-            sender.try_send(b"x".to_vec()).expect("queue capacity");
+            enqueue_terminal_input(&sender, b"x".to_vec()).expect("queue capacity");
         }
-        assert!(matches!(
-            sender.try_send(b"x".to_vec()),
-            Err(std::sync::mpsc::TrySendError::Full(_))
-        ));
+        assert!(enqueue_terminal_input(&sender, b"x".to_vec()).is_err());
+        assert_eq!(sender.reserved(), INPUT_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn stalled_terminal_bounds_large_pastes_and_refunds_failed_sends() {
+        let (sender, receiver) = terminal_input_channel();
+        let mut paste = Vec::with_capacity(INPUT_BYTE_BUDGET);
+        paste.push(b'x');
+        let allocation = paste.as_ptr();
+        enqueue_terminal_input(&sender, paste).unwrap();
+        let writing = receiver.recv().unwrap();
+        assert_eq!(writing.body.as_ptr(), allocation);
+        assert!(enqueue_terminal_input(&sender, vec![1]).is_err());
+        drop(writing);
+        enqueue_terminal_input(&sender, vec![2]).unwrap();
+        drop(receiver);
+        assert!(enqueue_terminal_input(&sender, vec![3]).is_err());
+        assert_eq!(sender.reserved(), 0);
     }
 
     /// A `Write` sink that records everything written, for the writer-thread tests.
@@ -905,7 +1079,7 @@ mod tests {
         spawn_terminal_writer(Box::new(sink), receiver).expect("writer thread");
 
         for byte in b"abcdefghij" {
-            sender.send(vec![*byte]).expect("queued");
+            enqueue_terminal_input(&sender, vec![*byte]).expect("queued");
         }
         // Dropping the session's sender is what ends the thread; once it has, the
         // queue is fully drained.

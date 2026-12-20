@@ -30,12 +30,30 @@ const ImageViewer = lazy(() =>
 
 function Welcome() {
   const mod = isMac() ? "⌘" : "Ctrl";
+  const welcomeRef = useRef<HTMLDivElement>(null);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const welcome = welcomeRef.current;
+    const area = welcome?.parentElement;
+    if (!welcome || !area) return;
+    // Measure the unwrapped hints, including padding. Both font changes and
+    // panel resizes affect fit. Hidden content keeps its intrinsic dimensions.
+    const measure = () => {
+      setClipped(welcome.getBoundingClientRect().width > area.getBoundingClientRect().width);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(area);
+    observer.observe(welcome);
+    return () => observer.disconnect();
+  }, []);
+  const style = clipped ? { visibility: "hidden" as const } : undefined;
   return (
     <>
-      <div className="tab-bar" role="tablist" aria-label="Open editors">
+      <div className="tab-bar" role="tablist" aria-label="Open editors" style={style}>
         <span>No open editors</span>
       </div>
-      <div className="editor-welcome">
+      <div className="editor-welcome" ref={welcomeRef} style={style}>
         <h1>Lyceum</h1>
         <p>A lightweight research IDE.</p>
         <ul className="welcome-hints">
@@ -88,24 +106,8 @@ export function EditorArea() {
     window.setTimeout(() => getActiveEditor()?.focus(), 0);
   }
 
-  // Hide the welcome screen when the editor column is too narrow to show it
-  // (e.g. a right-docked terminal dragged wide) so it never paints clipped
-  // fragments. 320px comfortably fits the title and the widest hint row.
-  const areaRef = useRef<HTMLElement>(null);
-  const [tooNarrowForWelcome, setTooNarrowForWelcome] = useState(false);
-  useLayoutEffect(() => {
-    const el = areaRef.current;
-    if (!el) return;
-    const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? 0;
-      setTooNarrowForWelcome(width > 0 && width < 320);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
   return (
-    <section className="editor-area" aria-label="Editor" ref={areaRef}>
+    <section className="editor-area" aria-label="Editor">
       {hasDocs ? (
         <>
           <TabBar />
@@ -162,7 +164,7 @@ export function EditorArea() {
             )}
           </div>
         </>
-      ) : tooNarrowForWelcome ? null : (
+      ) : (
         <Welcome />
       )}
     </section>

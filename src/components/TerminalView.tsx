@@ -20,9 +20,10 @@ import {
   onPtyData,
   onPtyExit,
   resizePty,
+  resumePty,
   writePty,
 } from "../lib/terminal";
-import { useSettingsStore } from "../state/settingsStore";
+import { DEFAULT_SETTINGS, useSettingsStore } from "../state/settingsStore";
 import { useThemeStore } from "../state/themeStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
 import { getActiveDoc, useEditorStore } from "../state/editorStore";
@@ -36,11 +37,16 @@ import {
 } from "../lib/terminalKeys";
 import { isMac } from "../hooks/useLayoutKeybindings";
 
+// Keep the same line history as the Output panel. xterm stores complete
+// cell rows even for short lines, so do not grow it with the session age.
+const SCROLLBACK_LINES = 5000;
+
 export interface TerminalViewProps {
   id: string;
   cwd: string | null;
   active: boolean;
   startupCommand?: string;
+  resumeId?: string;
 }
 
 // xterm colors derived from the active theme's CSS custom properties (read off
@@ -59,6 +65,10 @@ function xtermThemeFromCss(el: HTMLElement) {
   };
 }
 
+// Use a renderer-specific prefix as well: a JavaScript counter restarts on
+// recovery and would otherwise collide with a live shell. Use the same
+// 128 bits of randomness as a UUID without requiring a secure origin.
+const rendererId = crypto.getRandomValues(new Uint32Array(4)).join("_");
 // Monotonic per-mount token. Each mount talks to a backend PTY under a unique id
 // so a previous mount's cleanup (closePty) can never tear down the PTY belonging
 // to a fresh remount that reused the same React-level terminal id.
@@ -69,6 +79,7 @@ export function TerminalView({
   cwd,
   active,
   startupCommand,
+  resumeId,
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -79,12 +90,12 @@ export function TerminalView({
     if (!host) return;
 
     const term = new Terminal({
-      fontSize: 13,
+      fontSize: DEFAULT_SETTINGS.fontSize,
       fontFamily:
         '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
       theme: xtermThemeFromCss(host),
       cursorBlink: true,
-      scrollback: 5000,
+      scrollback: SCROLLBACK_LINES,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -100,7 +111,7 @@ export function TerminalView({
     // Unique backend PTY id for this mount (see terminalMountSeq). Uses `_` as
     // the separator because the id is interpolated into Tauri event names
     // (`terminal:data:<ptyId>`), which only allow alphanumerics, `-/:_`.
-    const ptyId = `${id}_${(terminalMountSeq += 1)}`;
+    const ptyId = resumeId ?? `${id}_${rendererId}_${++terminalMountSeq}`;
     let disposed = false;
     // Coalesce PTY output into one write per animation frame so a backlog (e.g.
     // catching up after the screen unlocks, or a verbose command) doesn't make
@@ -254,12 +265,16 @@ export function TerminalView({
         // must not unlisten them again.
         offData = undefined;
         offExit = undefined;
-        await createPty(ptyId, {
-          shell: settings.shellPath || null,
-          cwd: resolvedCwd,
-          cols: term.cols,
-          rows: term.rows,
-        });
+        if (resumeId) {
+          await resumePty(resumeId);
+        } else {
+          await createPty(ptyId, {
+            shell: settings.shellPath || null,
+            cwd: resolvedCwd,
+            cols: term.cols,
+            rows: term.rows,
+          });
+        }
         // The view may have unmounted while the PTY was being created; close the
         // just-created PTY instead of leaking the shell process.
         if (disposed) {
@@ -280,7 +295,7 @@ export function TerminalView({
         ready = true;
         for (const chunk of pending) void writePty(ptyId, chunk);
         pending.length = 0;
-        if (startupCommand) void writePty(ptyId, startupCommand);
+        if (!resumeId && startupCommand) void writePty(ptyId, startupCommand);
       } catch (e) {
         // Unlisten anything that registered but never reached `unlistens`.
         offData?.();
@@ -334,13 +349,17 @@ export function TerminalView({
       outputBatcher.dispose();
       pasteQueue.dispose();
       useTerminalStore.getState().clearBackendPtyId(id, ptyId);
-      void closePty(ptyId);
+      // StrictMode can clean up the first effect before it owns a session.
+      // A successful in-flight create closes itself in the disposed branch.
+      if (ready || (resumeId && !useTerminalStore.getState().terminals.some((t) => t.id === id))) {
+        void closePty(ptyId);
+      }
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, cwd]);
+  }, [id, cwd, resumeId]);
 
   // Re-fit and focus when this terminal becomes the active tab. Guard against a
   // hidden host (0 size) so we never fit to the collapsed 2x1 minimum.

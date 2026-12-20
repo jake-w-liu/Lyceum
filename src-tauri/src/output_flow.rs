@@ -8,6 +8,13 @@
 
 use std::sync::{Condvar, Mutex};
 
+// A pipe read and a terminal batch have the same target payload size. Keep
+// the total normal output waiting on each side of the IPC boundary within
+// 256 KiB per stream, independently of the number of reads in a batch.
+pub(crate) const STREAM_BATCH_BYTES: usize = 32 * 1024;
+pub(crate) const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+pub(crate) const STREAM_BATCH_SLOTS: usize = STREAM_BUFFER_BYTES / STREAM_BATCH_BYTES;
+
 struct State {
     in_flight: usize,
     cancelled: bool,

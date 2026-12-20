@@ -11,7 +11,7 @@ use std::env;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -34,65 +34,22 @@ const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
 const INPUT_QUEUE_CAPACITY: usize = 64;
 /// At most this many complete server messages may wait in Tauri/WebView. A
 /// single message is capped separately by `MAX_CONTENT_LENGTH`.
-const MAX_IN_FLIGHT_OUTPUT_MESSAGES: usize = 4;
+const MAX_IN_FLIGHT_OUTPUT_MESSAGES: usize = INPUT_BYTE_BUDGET / MAX_CONTENT_LENGTH;
 
 // A stalled pipe must not hold 64 entire documents. Allow a single
 // larger body on an empty pipe (JSON escaping can expand a 50 MiB file).
 const INPUT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
-#[derive(Clone)]
-struct LspInput {
-    tx: std::sync::mpsc::SyncSender<QueuedBody>,
-    bytes: Arc<AtomicUsize>,
-}
-
-struct QueuedBody {
-    body: String,
-    bytes: Arc<AtomicUsize>,
-}
-
-impl Drop for QueuedBody {
-    fn drop(&mut self) {
-        // Also releases the reservation on a failed send or broken pipe.
-        self.bytes
-            .fetch_sub(self.body.capacity(), Ordering::Relaxed);
-    }
-}
+type LspInput = crate::input_queue::Sender<String>;
+type QueuedBody = crate::input_queue::Queued<String>;
 
 fn lsp_input_channel() -> (LspInput, std::sync::mpsc::Receiver<QueuedBody>) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
-    (
-        LspInput {
-            tx,
-            bytes: Arc::default(),
-        },
-        rx,
-    )
+    crate::input_queue::channel(INPUT_QUEUE_CAPACITY, INPUT_BYTE_BUDGET)
 }
 
 fn enqueue_lsp_input(input: &LspInput, body: String) -> Result<(), String> {
-    const FULL: &str = "lsp server input queue full";
-    let size = body.capacity();
-    input
-        .bytes
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            if used == 0 || size <= INPUT_BYTE_BUDGET.saturating_sub(used) {
-                used.checked_add(size)
-            } else {
-                None
-            }
-        })
-        .map_err(|_| FULL.to_string())?;
-    input
-        .tx
-        .try_send(QueuedBody {
-            body,
-            bytes: input.bytes.clone(),
-        })
-        .map_err(|error| match error {
-            std::sync::mpsc::TrySendError::Full(_) => FULL.to_string(),
-            std::sync::mpsc::TrySendError::Disconnected(_) => "lsp server input closed".to_string(),
-        })
+    let capacity = body.capacity();
+    input.enqueue(body, capacity, "lsp server")
 }
 
 // A persistent small buffer coalesces header writes. Large bodies pass through
@@ -592,7 +549,7 @@ mod tests {
             enqueue_lsp_input(&sender, "x".into()).unwrap_err(),
             "lsp server input closed"
         );
-        assert_eq!(sender.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(sender.reserved(), 0);
     }
 
     #[test]

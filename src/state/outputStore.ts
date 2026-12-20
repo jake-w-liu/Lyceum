@@ -119,7 +119,7 @@ function scheduleFlush(): void {
     flushOutputBuffer();
   };
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush);
-  else setTimeout(flush, 16);
+  else queueMicrotask(flush);
 }
 
 /** Buffer a streamed output line for batched flushing (see scheduleFlush). */
@@ -140,10 +140,7 @@ export function appendOutputBuffered(line: string): void {
   }
   // A hidden WebView can defer animation frames indefinitely. Keep the backing
   // array bounded too, not just its logical live suffix.
-  if (
-    outputBufferStart >= 256 ||
-    outputBufferStart * 2 >= outputBuffer.length
-  ) {
+  if (outputBufferStart * 2 >= outputBuffer.length) {
     outputBuffer = outputBuffer.slice(outputBufferStart);
     outputBufferStart = 0;
   }

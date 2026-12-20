@@ -445,8 +445,16 @@ the **Tauri path API** (`app.path().app_config_dir()`), centralized in
   `wordWrap`, `shellPath`, `terminalCwdBehavior`, `runtimePaths`,
   `latexBuildCommand`, `restoreWorkspaceOnStartup`, `minimap`, `lineNumbers`,
   `zoomLevel`.
-- `restoreWorkspaceOnStartup` controls whether `workspace.json` is replayed at
-  launch (M10).
+- A fresh window uses its explicit launch folder first, then `workspace.json`
+  if `restoreWorkspaceOnStartup` is enabled. Rust keeps the accepted folder
+  (including an empty window) by native window label until the window closes.
+  Recovering one window leaves the shared startup folder unchanged.
+- On macOS, if WebKit discards a renderer, Lyceum waits for the user to choose
+  **Window → Recover Stopped Window**. The command reloads only a stopped
+  window. Language servers lose their client and are released. Live terminals
+  reconnect when the terminal panel mounts, without rerunning startup commands.
+  Editor tabs, unsaved changes and old terminal scrollback live in the renderer
+  and may be lost.
 
 ---
 

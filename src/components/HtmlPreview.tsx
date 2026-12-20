@@ -2,13 +2,13 @@
 // the iframe so ordinary HTML previews can run, but `allow-same-origin` is
 // intentionally omitted so project HTML does not gain app/WebView powers.
 
+import { EDIT_DEBOUNCE_MS } from "../lib/uiTiming";
 import { useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEditorStore } from "../state/editorStore";
 import { baseName, useWorkspaceStore } from "../state/workspaceStore";
 
 const HTML_PREVIEW_SANDBOX = "allow-scripts allow-forms";
-const RENDER_DEBOUNCE_MS = 150;
 
 export function HtmlPreview({ path }: { path: string }) {
   const content = useEditorStore(
@@ -20,7 +20,7 @@ export function HtmlPreview({ path }: { path: string }) {
   // doesn't re-parse the HTML and fully reload the iframe on every keystroke.
   const [debounced, setDebounced] = useState(content);
   useEffect(() => {
-    const timer = setTimeout(() => setDebounced(content), RENDER_DEBOUNCE_MS);
+    const timer = setTimeout(() => setDebounced(content), EDIT_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [content]);
 

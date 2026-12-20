@@ -107,15 +107,7 @@ pub fn focus_window_relative(app: AppHandle, direction: i8) -> Result<(), String
     focus_adjacent_window(&app, direction)
 }
 
-/// Reserve a unique label before a native window is built. Callers that need to
-/// publish per-window startup state must do so after this reservation and before
-/// `open_new_window_with_label`; otherwise the WebView can mount and consume the
-/// state before it has been recorded.
-pub(crate) fn reserve_window_label<R: Runtime>(app: &AppHandle<R>) -> String {
-    next_window_label(app)
-}
-
-pub(crate) fn open_new_window_with_label<R: Runtime>(
+fn open_new_window_with_label<R: Runtime>(
     app: &AppHandle<R>,
     label: String,
 ) -> Result<WebviewWindow<R>, String> {
@@ -152,27 +144,24 @@ fn prepare_then_build<T>(
     }
 }
 
-pub(crate) fn open_new_window_prepared<R: Runtime>(
+pub fn open_new_window<R: Runtime>(
     app: &AppHandle<R>,
-    prepare: impl FnOnce(&str) -> Result<(), String>,
-    rollback: impl FnOnce(&str),
+    dir: Option<String>,
 ) -> Result<WebviewWindow<R>, String> {
-    let label = reserve_window_label(app);
+    // Reserve the window's workspace before its WebView can run any script.
+    let label = next_window_label(app);
+    let state = app.state::<crate::WindowWorkspaces>();
     prepare_then_build(
         &label,
-        prepare,
+        |label| state.register(label, dir),
         || open_new_window_with_label(app, label.clone()),
-        rollback,
+        |label| state.remove(label),
     )
-}
-
-pub fn open_new_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, String> {
-    open_new_window_prepared(app, |_| Ok(()), |_| {})
 }
 
 #[tauri::command]
 pub fn new_window(app: AppHandle) -> Result<(), String> {
-    open_new_window(&app).map(|_| ())
+    open_new_window(&app, None).map(|_| ())
 }
 
 /// Quit the application, prompting EVERY window about its own unsaved changes —

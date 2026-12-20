@@ -24,6 +24,20 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::path_access::{self, PathAccessManager};
 
+// Child status must be observed without reaping the process group leader.
+// Keep the poll interval short relative to shutdown and pipe drain deadlines.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+// Allow cooperative shutdown, then a separate window to collect exit status.
+const TERMINATION_GRACE: Duration = Duration::from_secs(2);
+const REAP_GRACE: Duration = Duration::from_secs(1);
+// Bound the wait on inherited pipes and acknowledgements from a sleeping UI.
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+// A cancel may arrive before startup registers its run. Expire a missed
+// request after one complete shutdown and drain cycle.
+const PENDING_CANCEL_LIFETIME: Duration = TERMINATION_GRACE
+    .saturating_add(REAP_GRACE)
+    .saturating_add(OUTPUT_DRAIN_GRACE);
+
 struct OwnedChildState {
     child: Child,
     /// Once set, every later waiter returns this status without touching the OS
@@ -282,9 +296,9 @@ impl RunManager {
         // exit event can terminate this process immediately, so detached reapers
         // would not get a chance to prevent orphaned grandchildren.
         for child in children {
-            if wait_owned_child_until(&child, Duration::from_secs(3)).is_none() {
+            if wait_owned_child_until(&child, TERMINATION_GRACE + REAP_GRACE).is_none() {
                 force_kill_owned_child(&child);
-                let _ = wait_owned_child_until(&child, Duration::from_secs(1));
+                let _ = wait_owned_child_until(&child, REAP_GRACE);
             }
         }
         self.teardowns.shutdown_and_join();
@@ -668,8 +682,8 @@ pub(crate) struct OutputChunk {
 /// Maximum run/build events emitted but not yet accepted by JavaScript. With a
 /// normal 32 KiB read this bounds queued payloads to roughly 256 KiB per run;
 /// a forced 1 MiB newline-less line remains bounded to eight such payloads.
-const MAX_IN_FLIGHT_RUN_OUTPUT_EVENTS: usize = 8;
-const RUN_OUTPUT_READ_SIZE: usize = 32 * 1024;
+const MAX_IN_FLIGHT_RUN_OUTPUT_EVENTS: usize = crate::output_flow::STREAM_BATCH_SLOTS;
+const RUN_OUTPUT_READ_SIZE: usize = crate::output_flow::STREAM_BATCH_BYTES;
 
 /// Incremental splitter that turns a child's raw output bytes into log lines.
 ///
@@ -1075,7 +1089,7 @@ fn terminate_and_reap_owned_child(child: &OwnedRun) -> Option<ExitStatus> {
         // Do not call try_wait during the grace period: it would reap a leader
         // that exits on TERM and make its numeric process-group id reusable while
         // a TERM-ignoring grandchild is still alive.
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(TERMINATION_GRACE);
         let mut owned = child
             .state
             .lock()
@@ -1130,7 +1144,7 @@ pub(crate) fn wait_owned_child(child: &OwnedRun) -> Option<ExitStatus> {
         if let Some(completion) = completion {
             return completion.wait_until(None);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(CHILD_POLL_INTERVAL);
     }
 }
 
@@ -1168,7 +1182,7 @@ fn wait_owned_child_until(child: &OwnedRun, timeout: Duration) -> Option<ExitSta
         if Instant::now() >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(CHILD_POLL_INTERVAL);
     }
 }
 
@@ -1188,7 +1202,7 @@ fn wait_for_owned_child_and_output_drain(
 
         match poll_owned_child_without_reaping(child) {
             Ok(OwnedChildPoll::Running) => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(CHILD_POLL_INTERVAL);
             }
             Ok(OwnedChildPoll::Terminating(completion)) => {
                 let status = completion.wait_until(None);
@@ -1495,14 +1509,14 @@ pub(crate) fn stream_child(
             let _ = drained_tx.send(());
         });
         let (status, output_drained) =
-            wait_for_owned_child_and_output_drain(&child, &drained_rx, Duration::from_secs(2));
+            wait_for_owned_child_and_output_drain(&child, &drained_rx, OUTPUT_DRAIN_GRACE);
         // A hidden/unresponsive WebView can leave both pumps waiting for an
         // acknowledgement after the child already exited. The drain window
         // preserves normal tail output; after it expires, cancel the flow so
         // the pump joiner cannot leak forever.
         if !output_drained {
             output_flow.cancel();
-            let _ = drained_rx.recv_timeout(Duration::from_secs(1));
+            let _ = drained_rx.recv_timeout(REAP_GRACE);
         }
         let code = status.and_then(|status| status.code()).unwrap_or(-1);
         // Remove only after coordinated drain/termination has completed. A late
@@ -1628,7 +1642,7 @@ fn expire_pending_cancel(
     token: u64,
 ) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(PENDING_CANCEL_LIFETIME);
         release_pending_cancel_if_owned(&pending_cancel, &key, Some(token));
     });
 }

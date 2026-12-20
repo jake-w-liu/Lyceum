@@ -5,7 +5,7 @@
 import { useEffect, useState } from "react";
 
 import { imageMimeForPath } from "../lib/fileTypes";
-import { readFileBytes } from "../lib/ipc";
+import { readPreviewBytes } from "../lib/previewRead";
 import { baseName } from "../state/workspaceStore";
 
 export function ImageViewer({ path }: { path: string }) {
@@ -13,25 +13,25 @@ export function ImageViewer({ path }: { path: string }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const read = new AbortController();
     let objectUrl: string | null = null;
     setUrl(null);
     setError(null);
 
     (async () => {
       try {
-        const bytes = await readFileBytes(path);
-        if (cancelled) return;
+        const bytes = await readPreviewBytes(path, read.signal);
+        if (read.signal.aborted) return;
         const mime = imageMimeForPath(path) ?? "application/octet-stream";
         objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
         setUrl(objectUrl);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!read.signal.aborted) setError(e instanceof Error ? e.message : String(e));
       }
     })();
 
     return () => {
-      cancelled = true;
+      read.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [path]);

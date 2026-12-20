@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react";
 import { useTerminalStore } from "../state/terminalStore";
 import { useWorkspaceStore } from "../state/workspaceStore";
+import { livePtys } from "../lib/terminal";
 import { TerminalView } from "./TerminalView";
 import { Icon } from "./Icon";
 
@@ -18,13 +19,31 @@ export function TerminalPanel() {
   const rootPath = useWorkspaceStore((s) => s.rootPath);
   const [renamingId, setRenamingId] = useState<string | null>(null);
 
+  // Do not create a replacement shell before checking what survived. Delay
+  // mounting new views too, so a concurrent New Terminal never adopts itself.
+  const [checking, setChecking] = useState(() => "__TAURI_INTERNALS__" in window);
+  useEffect(() => {
+    if (!checking) return;
+    let cancelled = false;
+    void livePtys().then((ids) => {
+      if (!cancelled && ids.length) useTerminalStore.getState().recoverTerminals(ids);
+    }).catch((error) => {
+      console.error("Failed to list running terminals", error);
+    }).finally(() => {
+      if (!cancelled) setChecking(false);
+    });
+    return () => { cancelled = true; };
+  }, [checking]);
+
   // Auto-create a terminal on first mount, and again whenever the last one is
   // closed — the panel should never sit on a blank surface while visible.
   useEffect(() => {
-    if (useTerminalStore.getState().terminals.length === 0) {
+    if (!checking && useTerminalStore.getState().terminals.length === 0) {
       createTerminal(rootPath);
     }
-  }, [terminals.length, createTerminal, rootPath]);
+  }, [checking, terminals.length, createTerminal, rootPath]);
+
+  if (checking) return null;
 
   return (
     <div className="terminal-panel">
@@ -99,6 +118,7 @@ export function TerminalPanel() {
               cwd={t.cwd}
               active={t.id === activeId}
               startupCommand={t.startupCommand}
+              resumeId={t.resumeId}
             />
           </div>
         ))}

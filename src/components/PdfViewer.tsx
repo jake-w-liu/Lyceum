@@ -32,7 +32,9 @@ import * as pdfjsLib from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import { pdfDestination, type PdfDestination } from "../lib/pdfDestination";
-import { readFileBytes } from "../lib/ipc";
+import { EDIT_DEBOUNCE_MS } from "../lib/uiTiming";
+import { lineHeightPx, wheelPixels } from "../lib/wheel";
+import { readPreviewBytes } from "../lib/previewRead";
 import { usePreviewStore, type PdfFitMode } from "../state/previewStore";
 import { Icon } from "./Icon";
 import {
@@ -88,12 +90,13 @@ type PageRefs = MutableRefObject<Map<number, HTMLDivElement>>;
  *  (used to re-locate it in the text layer) plus whether it's the active one. */
 type PageHighlight = { occurrence: number; active: boolean };
 
-// A4-ish fallback so a not-yet-rendered page reserves plausible scroll space;
+// US Letter in PDF points (8.5 × 11 inches at 72 points per inch);
 // replaced by the page's real size the moment it first renders.
 const FALLBACK_SIZE = { w: 612, h: 792 };
 
 type PageSize = { w: number; h: number };
 
+// Match .pdf-scroll when the element has no computed layout (e.g. first paint).
 const DEFAULT_SCROLL_PADDING = 12;
 
 function fallbackVisiblePages(center: number, numPages: number): Set<number> {
@@ -811,6 +814,15 @@ function PdfPageInput({
 }
 
 export default function PdfViewer({ path }: { path: string }) {
+  // A hidden WebView still has a layout viewport. Its intersection observer
+  // alone never releases the on-screen canvases, text or annotation layers.
+  const [hidden, setHidden] = useState(() => document.hidden);
+  useEffect(() => {
+    const sync = () => setHidden(document.hidden);
+    document.addEventListener("visibilitychange", sync);
+    sync();
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, []);
   const saved = usePreviewStore.getState().viewState[path];
   const docRef = useRef<PDFDocumentProxy | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1102,7 +1114,8 @@ export default function PdfViewer({ path }: { path: string }) {
       if (!event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
       event.stopPropagation();
-      manualZoom((current) => zoomFromWheel(current, event.deltaY));
+      const pixels = wheelPixels(event.deltaY, event.deltaMode, el, el.clientHeight);
+      manualZoom((current) => zoomFromWheel(current, pixels));
     };
     el.addEventListener("wheel", handler, { passive: false });
     return () => el.removeEventListener("wheel", handler);
@@ -1111,11 +1124,12 @@ export default function PdfViewer({ path }: { path: string }) {
   // Load the document.
   useEffect(() => {
     let cancelled = false;
+    const read = new AbortController();
     let loadingTask: PDFDocumentLoadingTask | null = null;
     setLoadError(null);
     (async () => {
       try {
-        const data = await readFileBytes(path);
+        const data = await readPreviewBytes(path, read.signal);
         if (cancelled) return;
         const task = pdfjsLib.getDocument({
           data,
@@ -1149,6 +1163,7 @@ export default function PdfViewer({ path }: { path: string }) {
     return () => {
       cancelled = true;
       navigationRequestRef.current += 1;
+      read.abort();
       if (loadingTask && !loadingTask.destroyed) {
         void loadingTask.destroy().catch((error) => {
           console.warn("Failed to destroy PDF loading task:", error);
@@ -1199,7 +1214,10 @@ export default function PdfViewer({ path }: { path: string }) {
       );
       return;
     }
-    const io = new IntersectionObserver(
+    const wrap = scrollRef.current;
+    // Pre-render up to half the pane on each side. Size this to the actual
+    // reading pane so a short panel does not keep full screens of extra pages.
+    const createObserver = () => new IntersectionObserver(
       (entries) => {
         setVisiblePages((prev) => {
           const next = new Set(prev);
@@ -1212,11 +1230,23 @@ export default function PdfViewer({ path }: { path: string }) {
           return next;
         });
       },
-      // Render a screen ahead/behind so scrolling reveals ready pages.
-      { root: scrollRef.current, rootMargin: "400px 0px", threshold: 0.01 },
+      { root: wrap, rootMargin: Math.ceil((wrap?.clientHeight ?? 0) / 2) + "px 0px" },
     );
+    let io = createObserver();
+    let height = wrap?.clientHeight;
     for (const el of pageRefs.current.values()) io.observe(el);
-    return () => io.disconnect();
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (height === wrap?.clientHeight) return;
+      height = wrap?.clientHeight;
+      io.disconnect();
+      io = createObserver();
+      for (const el of pageRefs.current.values()) io.observe(el);
+    });
+    if (wrap) resize?.observe(wrap);
+    return () => {
+      resize?.disconnect();
+      io.disconnect();
+    };
   }, [numPages]);
 
   // The page indicator tracks the topmost page actually in the viewport. Keep
@@ -1355,9 +1385,10 @@ export default function PdfViewer({ path }: { path: string }) {
       0,
       offset.top + offset.height * anchor.ratioY + anchor.gapY - padding.top,
     );
-    // Only correct a genuine shift; avoid a no-op write that would spam scroll
-    // events and, under fixed test layouts, move nothing.
-    if (Math.abs(nextTop - wrap.scrollTop) > 0.5) {
+    // Fractional page positions can round to the same physical pixel. Avoid
+    // firing another scroll event when the displayed position is unchanged.
+    const scale = window.devicePixelRatio || 1;
+    if (Math.round(nextTop * scale) !== Math.round(wrap.scrollTop * scale)) {
       wrap.scrollTop = nextTop;
       anchor.scrollTop = wrap.scrollTop;
     }
@@ -1454,7 +1485,7 @@ export default function PdfViewer({ path }: { path: string }) {
         const initial = found.findIndex((m) => m.pageNumber >= current);
         setActiveMatch(found.length ? (initial === -1 ? 0 : initial) : -1);
       })();
-    }, 150);
+    }, EDIT_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       if (findTimerRef.current) clearTimeout(findTimerRef.current);
@@ -1568,7 +1599,9 @@ export default function PdfViewer({ path }: { path: string }) {
       const interactive = !!target.closest("button, a, select");
       if (wrap && !interactive) {
         event.preventDefault();
-        const lineStep = 48;
+        // One arrow press advances three text lines. Page keys retain that
+        // much reading context across consecutive screens.
+        const lineStep = 3 * lineHeightPx(wrap);
         const pageStep = Math.max(lineStep, wrap.clientHeight - lineStep);
         switch (event.key) {
           case "ArrowUp":
@@ -1809,7 +1842,7 @@ export default function PdfViewer({ path }: { path: string }) {
                 doc={doc}
                 pageNumber={n}
                 zoom={zoom}
-                visible={n === page || visiblePages.has(n)}
+                visible={!hidden && (n === page || visiblePages.has(n))}
                 pageRefs={pageRefs}
                 linkService={linkService}
                 searchQuery={searchQuery}

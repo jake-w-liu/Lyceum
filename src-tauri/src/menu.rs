@@ -106,6 +106,7 @@ pub fn build_app_menu<R: Runtime>(handle: &AppHandle<R>) -> tauri::Result<Menu<R
         .separator();
     #[cfg(target_os = "macos")]
     let window_menu = window_menu
+        .item(&MenuItemBuilder::with_id("window.recover", "Recover Stopped Window").build(handle)?)
         // Explicit native accelerators make the standard macOS window-cycle
         // chords work even while WKWebView/xterm owns keyboard focus.
         .item(

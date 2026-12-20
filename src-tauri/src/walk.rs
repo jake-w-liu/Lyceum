@@ -14,6 +14,10 @@ use crate::workspace_paths::{
     path_resolves_into_workspace_trash, path_resolves_through_workspace_names, INDEX_EXCLUDED_DIRS,
 };
 
+// Quick Open retains the entire candidate list while filtering. Enforce
+// the 5,000-path product limit before serializing the list into the WebView.
+const QUICK_OPEN_PATH_LIMIT: usize = 5_000;
+
 /// Recursively collect absolute file paths under `root`, skipping a fixed set of
 /// directories. Stops once `max` files have been collected, then sorts the
 /// result. Returns an error string if `root` is not a directory.
@@ -115,7 +119,7 @@ pub fn list_workspace_files(
     root: String,
 ) -> Result<Vec<String>, String> {
     let root = path_access::ensure_existing_dir_allowed(&app, &window, &access, Path::new(&root))?;
-    list_files(&root, 5000)
+    list_files(&root, QUICK_OPEN_PATH_LIMIT)
 }
 
 #[cfg(test)]

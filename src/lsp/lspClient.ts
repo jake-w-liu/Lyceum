@@ -127,6 +127,10 @@ export function setOpenDocsProvider(
 
 /** Delay before the single automatic restart after an unexpected server exit. */
 const RESTART_DELAY_MS = 1000;
+// Keep the shutdown request and the post-exit grace within the native
+// two-second termination interval. A hung server cannot block shutdown.
+const SHUTDOWN_TIMEOUT_MS = 1500;
+const EXIT_GRACE_MS = 150;
 
 export function getSession(languageId: string): LspSession | undefined {
   return sessions.get(languageId);
@@ -333,9 +337,9 @@ export async function stopServer(languageId: string): Promise<void> {
   // across the round-trip so the shutdown response can be routed.
   if (session.initialized) {
     try {
-      await withTimeout(session.rpc.request("shutdown"), 1500);
+      await withTimeout(session.rpc.request("shutdown"), SHUTDOWN_TIMEOUT_MS);
       session.rpc.notify("exit");
-      await delay(150);
+      await delay(EXIT_GRACE_MS);
     } catch {
       // Server unresponsive — fall through to the force-kill below.
     }

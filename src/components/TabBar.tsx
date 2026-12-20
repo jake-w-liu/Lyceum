@@ -24,15 +24,12 @@ import {
   type ContextMenuItem,
 } from "../state/contextMenuStore";
 
-function wheelDeltaToPixels(
-  delta: number,
-  deltaMode: number,
-  viewportWidth: number,
-): number {
-  if (deltaMode === 1) return delta * 16;
-  if (deltaMode === 2) return delta * viewportWidth;
-  return delta;
-}
+import { wheelPixels } from "../lib/wheel";
+
+// Keep a usable drag target even with hundreds of tabs. The idle timeout
+// covers WebViews and gestures that do not dispatch scrollend.
+const MIN_THUMB_WIDTH_PX = 24;
+const SCROLL_IDLE_MS = 450;
 
 function revealActiveTab(list: HTMLDivElement) {
   list.querySelector(".tab.active")?.scrollIntoView?.({
@@ -60,13 +57,17 @@ function useTabScrolling() {
       thumb.removeAttribute("data-scrolling");
     }
 
+    function onScrollEnd() {
+      if (!drag) hide();
+    }
+
     function show() {
       const width = list.clientWidth;
       const total = list.scrollWidth;
       if (!width || total <= width) return hide();
       // Keep a grab target even for hundreds of tabs. The thumb must
       // still have room to travel across a very narrow editor.
-      const size = Math.max(Math.min(24, width / 2), (width * width) / total);
+      const size = Math.max(Math.min(MIN_THUMB_WIDTH_PX, width / 2), (width * width) / total);
       const progress = Math.max(
         0,
         Math.min(1, list.scrollLeft / (total - width)),
@@ -76,7 +77,7 @@ function useTabScrolling() {
       thumb.setAttribute("data-scrolling", "");
       window.clearTimeout(idleTimer);
       // Bridge short pauses within a wheel gesture, including momentum.
-      if (!drag) idleTimer = window.setTimeout(hide, 450);
+      if (!drag) idleTimer = window.setTimeout(hide, SCROLL_IDLE_MS);
     }
 
     function onWheel(event: WheelEvent) {
@@ -89,9 +90,10 @@ function useTabScrolling() {
       if (horizontal && event.currentTarget !== thumb) return;
       if (list.scrollWidth <= list.clientWidth) return;
       const before = list.scrollLeft;
-      list.scrollLeft += wheelDeltaToPixels(
+      list.scrollLeft += wheelPixels(
         horizontal ? event.deltaX : event.deltaY,
         event.deltaMode,
+        list,
         list.clientWidth,
       );
       if (event.cancelable && list.scrollLeft !== before)
@@ -129,6 +131,7 @@ function useTabScrolling() {
     resize.observe(list);
     list.addEventListener("wheel", onWheel, { passive: false });
     list.addEventListener("scroll", show);
+    list.addEventListener("scrollend", onScrollEnd);
     thumb.addEventListener("wheel", onWheel, { passive: false });
     thumb.addEventListener("pointerdown", startDrag);
     thumb.addEventListener("pointermove", moveDrag);
@@ -138,6 +141,7 @@ function useTabScrolling() {
       hide();
       list.removeEventListener("wheel", onWheel);
       list.removeEventListener("scroll", show);
+      list.removeEventListener("scrollend", onScrollEnd);
       thumb.removeEventListener("wheel", onWheel);
       thumb.removeEventListener("pointerdown", startDrag);
       thumb.removeEventListener("pointermove", moveDrag);

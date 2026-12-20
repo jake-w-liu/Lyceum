@@ -55,10 +55,9 @@ import { Icon } from "./Icon";
 // Long enough that a double-click (which opens the file) cancels it first.
 const RENAME_CLICK_DELAY_MS = 400;
 
-// One ⌘V press delivers both a keydown and a DOM paste event (and the native
-// Edit→Paste menu item delivers only the event). Pastes arriving within this
-// window are repeats of the same press, not a second intentional paste.
-const PASTE_EVENT_DEDUP_MS = 400;
+// Inline creation occupies a child row, one indentation past its parent.
+const TREE_GUTTER_PX = 8;
+const TREE_INDENT_PX = 12;
 
 // Join a parent directory and a child name without ever doubling the separator
 // (e.g. a parent of "/" must yield "/name", not "//name").
@@ -637,7 +636,7 @@ function TreeNode({
         data-repo-color={repoColor}
         data-row-isdir={entry.isDir ? "1" : ""}
         draggable={!renaming}
-        style={{ paddingLeft: 8 + depth * 12 }}
+        style={{ paddingLeft: TREE_GUTTER_PX + depth * TREE_INDENT_PX }}
         onContextMenu={onContextMenu}
         onDragStart={(e) => {
           const entries = entriesForDrag();
@@ -852,7 +851,7 @@ function CreateInput({
 }) {
   return (
     <li className="tree-node" role="none">
-      <div className="tree-row" style={{ paddingLeft: 20 + depth * 12 }}>
+      <div className="tree-row" style={{ paddingLeft: TREE_GUTTER_PX + (depth + 1) * TREE_INDENT_PX }}>
         <input
           ref={inputRef}
           className="tree-rename-input"
@@ -952,7 +951,7 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
   });
   const clipboardChangeCountRef = useRef(-1);
   const clipboardWriteTail = useRef<Promise<number>>(Promise.resolve(-1));
-  const pasteHandledAtRef = useRef(0);
+  const pasteKeyDown = useRef(false);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const dragDropCommittedRef = useRef(false);
   const [pendingFocusPath, setPendingFocusPath] = useState<string | null>(null);
@@ -1015,40 +1014,34 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
     return true;
   }
 
-  // Deferred focus restoration: rename/delete trigger a tree refresh, so the
-  // target row may not exist until the refreshed children arrive. Retry on
-  // visible-entries changes, but with a bounded life: never steal focus from
-  // an inline rename/create input the user opened while the refresh was in
-  // flight (focusing the row would blur and commit/cancel it), and give up
-  // after the entries change a couple of times without the row appearing.
-  const pendingFocusDeadlineRef = useRef(0);
+  // A remote listing can take arbitrarily long. Retry until the target's
+  // own parent has loaded for this refresh, or the user changes focus.
   function requestRowFocus(path: string) {
-    // Time budget rather than a per-change count: one tree mutation bumps the
-    // refresh nonce for EVERY expanded directory, and each completing reload
-    // changes visibleEntries. A miss-count budget was consumed by those
-    // unrelated sibling reloads before the target row's own listing arrived,
-    // silently dropping keyboard focus to <body>. A deadline keeps retrying
-    // until the row appears or the window elapses.
-    pendingFocusDeadlineRef.current = Date.now() + 1500;
     setPendingFocusPath(path);
   }
   useEffect(() => {
     if (!pendingFocusPath) return;
-    if (isEditableEventTarget(document.activeElement)) {
-      setPendingFocusPath(null);
+    const cancel = () => setPendingFocusPath(null);
+    if (isEditableEventTarget(document.activeElement) || focusRow(pendingFocusPath)) {
+      cancel();
       return;
     }
-    if (focusRow(pendingFocusPath)) {
-      setPendingFocusPath(null);
+    const tree = useTreeStore.getState();
+    if (tree.loadedAtNonce[parentDirectory(pendingFocusPath)] === tree.refreshNonce) {
+      cancel();
       return;
     }
-    // Not in the DOM yet — keep the request alive across completing reloads
-    // (each changes visibleEntries and re-runs this effect) until the deadline.
-    // The deadline also prevents a late, unexpected focus steal.
-    if (Date.now() > pendingFocusDeadlineRef.current) setPendingFocusPath(null);
-    // focusRow only reads refs/DOM; visibleEntries drives the retry.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingFocusPath, visibleEntries]);
+    // Cancel before a click, keypress or focus change elsewhere can be
+    // overwritten by a late rename result.
+    document.addEventListener("pointerdown", cancel, true);
+    document.addEventListener("keydown", cancel, true);
+    document.addEventListener("focusin", cancel, true);
+    return () => {
+      document.removeEventListener("pointerdown", cancel, true);
+      document.removeEventListener("keydown", cancel, true);
+      document.removeEventListener("focusin", cancel, true);
+    };
+  }, [pendingFocusPath, visibleEntries, refreshNonce]);
 
   useEffect(() => {
     if (rootLoadedAtNonce !== refreshNonce) loadInto(rootPath, refreshNonce);
@@ -1880,7 +1873,10 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
       // The OS pasteboard may hold files even when the internal clipboard is
       // empty (e.g. a Finder copy), so always attempt the paste.
       e.preventDefault();
-      requestExplorerPaste();
+      if (!e.repeat) {
+        pasteKeyDown.current = true;
+        void pasteInto(selectedPasteDestination());
+      }
       return;
     }
     if (!mod && !e.altKey && (e.key === "Delete" || e.key === "Backspace")) {
@@ -1889,20 +1885,16 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
     }
   }
 
-  // ⌘V produces a keydown AND a DOM paste event (the native Edit→Paste menu
-  // item produces only the event). Collapse any repeat arriving within one
-  // press so a single paste can't import twice.
-  function requestExplorerPaste() {
-    const now = Date.now();
-    if (now - pasteHandledAtRef.current < PASTE_EVENT_DEDUP_MS) return;
-    pasteHandledAtRef.current = now;
-    void pasteInto(selectedPasteDestination());
-  }
-
+  // Suppress only the matching DOM paste from the same keystroke. Two
+  // intentional pastes close together must still work, including menu pastes.
   function onExplorerPaste(e: React.ClipboardEvent) {
     if (isEditableEventTarget(e.target)) return;
     e.preventDefault();
-    requestExplorerPaste();
+    if (pasteKeyDown.current) {
+      pasteKeyDown.current = false;
+      return;
+    }
+    void pasteInto(selectedPasteDestination());
   }
 
   function onExplorerCopy(e: React.ClipboardEvent) {
@@ -2021,6 +2013,10 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
       tabIndex={0}
       ref={explorerRef}
       onKeyDown={onExplorerKeyDown}
+      onKeyUp={(e) => {
+        if (e.key.toLowerCase() === "v" || !e.metaKey && !e.ctrlKey) pasteKeyDown.current = false;
+      }}
+      onBlur={() => { pasteKeyDown.current = false; }}
       onCopy={onExplorerCopy}
       onCut={onExplorerCut}
       onPaste={onExplorerPaste}

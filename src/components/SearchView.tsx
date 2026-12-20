@@ -8,10 +8,16 @@ import { useSearchStore, type SearchMatch } from "../state/searchStore";
 import { baseName, useWorkspaceStore } from "../state/workspaceStore";
 import { searchWorkspace } from "../lib/ipc";
 
+// Workspace scans are costlier than in-document find. Only start one after
+// a typing pause and at least two Unicode code points. Test the prefix
+// without copying a long pasted query into an array.
 const SEARCH_DEBOUNCE_MS = 250;
+const MULTI_CHARACTER_QUERY = /^.{2}/su;
 
 export function SearchView() {
   const query = useSearchStore((s) => s.query);
+  const trimmed = query.trim();
+  const searchable = MULTI_CHARACTER_QUERY.test(trimmed);
   const results = useSearchStore((s) => s.results);
   const searching = useSearchStore((s) => s.searching);
   const rootPath = useWorkspaceStore((s) => s.rootPath);
@@ -29,11 +35,10 @@ export function SearchView() {
 
   useEffect(() => {
     if (timer.current) clearTimeout(timer.current);
-    const trimmed = query.trim();
     const seq = ++seqRef.current;
     setError(null);
     setActiveIndex(0);
-    if (!rootPath || trimmed.length < 2) {
+    if (!rootPath || !searchable) {
       // Invalidate any in-flight search so it can't later overwrite the cleared list.
       useSearchStore.getState().setResults([]);
       useSearchStore.getState().setSearching(false);
@@ -63,7 +68,7 @@ export function SearchView() {
       seqRef.current += 1;
       useSearchStore.getState().setSearching(false);
     };
-  }, [query, rootPath]);
+  }, [trimmed, searchable, rootPath]);
 
   const openResult = (m: SearchMatch) =>
     useWorkspaceStore
@@ -91,7 +96,7 @@ export function SearchView() {
       ? "Searching…"
       : results.length > 0
         ? `${results.length} result${results.length === 1 ? "" : "s"}`
-        : query.trim().length >= 2
+        : searchable
           ? "No results"
           : "";
 

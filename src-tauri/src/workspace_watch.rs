@@ -196,7 +196,8 @@ const MAX_COALESCED_PATHS: usize = 2048;
 /// Queue depth between the notify worker and the coalescer. A full queue blocks
 /// only that watcher's own worker thread, which is correct backpressure: the
 /// producer is the filesystem, and the UI thread is never involved.
-const FS_EVENT_QUEUE_CAPACITY: usize = 4096;
+// Leave room for two full coalescing batches of single-path events.
+const FS_EVENT_QUEUE_CAPACITY: usize = 2 * MAX_COALESCED_PATHS;
 /// `kind` on a merged event. The field is part of the published payload but the
 /// frontend keys off `paths`/`gitChanged` only, so a burst of mixed kinds needs
 /// no per-kind fidelity.

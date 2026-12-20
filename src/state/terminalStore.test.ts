@@ -6,6 +6,16 @@ const get = () => useTerminalStore.getState();
 beforeEach(() => useTerminalStore.setState(initialTerminalData, false));
 
 describe("terminalStore", () => {
+  it("recovers each native shell once and preserves concurrent terminal commands", () => {
+    const active = get().createTerminal("/w", { startupCommand: "julia" });
+    get().recoverTerminals(["old-1", "old-2", "old-1"]);
+    get().recoverTerminals(["old-2"]);
+    expect(get().activeId).toBe(active);
+    expect(get().terminals.map(t => t.resumeId)).toEqual([undefined, "old-1", "old-2"]);
+    expect(get().terminals[1].startupCommand).toBeUndefined();
+    expect(get().createTerminal()).toBe("term-4");
+  });
+
   it("creates terminals with sequential ids and activates them", () => {
     const a = get().createTerminal("/w");
     expect(a).toBe("term-1");

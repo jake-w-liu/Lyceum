@@ -54,6 +54,8 @@ export interface OutputBatcher {
   dispose: () => void;
 }
 
+// Allow two native 32 KiB output batches per parser turn. The fallback
+// wakes at most four times a second when a hidden window has pending output.
 const DEFAULT_MAX_FLUSH_BYTES = 64 * 1024;
 const DEFAULT_IDLE_FLUSH_DELAY_MS = 250;
 
@@ -122,7 +124,7 @@ export function createOutputBatcher(opts: OutputBatcherOptions): OutputBatcher {
     if (pendingHead === pending.length) {
       pending.length = 0;
       pendingHead = 0;
-    } else if (pendingHead >= 256 && pendingHead * 2 >= pending.length) {
+    } else if (pendingHead * 2 >= pending.length) {
       pending.splice(0, pendingHead);
       pendingHead = 0;
     }

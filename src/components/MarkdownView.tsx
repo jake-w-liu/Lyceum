@@ -2,11 +2,11 @@
 // document's content (a primitive), debounces re-parsing, and memoizes the
 // render so a burst of typing doesn't re-run markdown-it on every keystroke.
 
+import { EDIT_DEBOUNCE_MS } from "../lib/uiTiming";
 import { useEffect, useMemo, useState } from "react";
 import { useEditorStore } from "../state/editorStore";
 import { renderMarkdown } from "../lib/markdown";
 
-const RENDER_DEBOUNCE_MS = 150;
 
 export interface MarkdownSourcePosition {
   line: number;
@@ -150,7 +150,7 @@ export function MarkdownView({
   const [debounced, setDebounced] = useState(content ?? "");
   useEffect(() => {
     if (content === undefined) return;
-    const timer = setTimeout(() => setDebounced(content), RENDER_DEBOUNCE_MS);
+    const timer = setTimeout(() => setDebounced(content), EDIT_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [content]);
 

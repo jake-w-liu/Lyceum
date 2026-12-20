@@ -8,6 +8,7 @@ import { useTreeStore } from "../state/treeStore";
 import { listWorkspaceFiles } from "../lib/ipc";
 import { fuzzyFilter } from "../lib/fuzzy";
 
+// Bound the live DOM list while still scoring all indexed paths.
 const MAX_RESULTS = 100;
 
 // The directory shown after a result's file name (VS Code style), relative to

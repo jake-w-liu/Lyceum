@@ -46,6 +46,16 @@ describe("SearchView", () => {
     expect(searchWorkspace).not.toHaveBeenCalled();
   });
 
+  it("treats a supplementary Unicode character as one search character", async () => {
+    useWorkspaceStore.setState({ rootPath: ROOT });
+    render(<SearchView />);
+    const input = screen.getByLabelText("Search workspace");
+    fireEvent.change(input, { target: { value: "𝛀" } });
+    expect(screen.queryByText("No results")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "𝛀x" } });
+    await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith(ROOT, "𝛀x"));
+  });
+
   it("runs a debounced search and renders results", async () => {
     useWorkspaceStore.setState({ rootPath: ROOT });
     vi.mocked(searchWorkspace).mockResolvedValue([
