@@ -19,7 +19,14 @@ export async function readPdfTextContent(
   ) as ReadableStream<TextContent>;
   const reader = stream.getReader();
   const cancel = () => {
-    void reader.cancel().catch((error) => console.debug("PDF text stream cancellation failed", error));
+    // PDF.js asserts that cancel receives an Error before marking its worker
+    // stream closed. Without one, late chunks reach a closed DOM controller.
+    const reason = signal?.reason instanceof Error
+      ? signal.reason
+      : new Error("PDF text extraction cancelled");
+    void reader.cancel(reason).catch((error) => {
+      console.debug("PDF text stream cancellation failed", error);
+    });
   };
   signal?.addEventListener("abort", cancel, { once: true });
   const content: TextContent = {

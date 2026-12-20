@@ -2,7 +2,7 @@
 // indicator, an unsaved (dirty) dot, per-tab close buttons, and editor actions.
 // Reads and drives editor state via useEditorStore.
 
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Icon } from "./Icon";
 import {
   isInlinePreviewPath,
@@ -17,6 +17,13 @@ import {
   useEditorStore,
   type EditorDoc,
 } from "../state/editorStore";
+import { gitBadgeChar, gitStatusLabel } from "../lib/gitDecorations";
+import {
+  gitScopeForEntry,
+  gitStatusForEntry,
+  nestedRepository,
+  useGitStore,
+} from "../state/gitStore";
 import { useLayoutStore } from "../state/layoutStore";
 import { useOutputStore } from "../state/outputStore";
 import {
@@ -34,10 +41,62 @@ function wheelDeltaToPixels(
   return delta;
 }
 
+// Content edits can update the docs array on every keystroke. Keep repository
+// lookups independent of editor text and expose the exact owner in the tooltip.
+const TabLabel = memo(function TabLabel({
+  path,
+  name,
+  dirty,
+  active,
+}: {
+  path: string;
+  name: string;
+  dirty: boolean;
+  active: boolean;
+}) {
+  const setActive = useEditorStore((s) => s.setActive);
+  const git = useGitStore();
+  const repo = nestedRepository(git, path);
+  const status = gitStatusForEntry(git, path, false);
+  const scope = repo ? "nested" : gitScopeForEntry(git, path, false);
+  const decoration = status ? ` git-${status} git-scope-${scope}` : "";
+  const description = [
+    repo ? `Repository ${repo.root}` : "",
+    status ? gitStatusLabel(status, scope) : "",
+  ]
+    .filter(Boolean)
+    .join(" — ");
+
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      aria-description={description || undefined}
+      className="tab-label"
+      data-repo-color={repo?.color}
+      title={description ? `${path}\n${description}` : path}
+      onClick={() => setActive(path)}
+    >
+      {dirty && (
+        <span className="tab-dirty" aria-hidden="true">
+          ●
+        </span>
+      )}
+      {repo && <Icon name="git-branch" size={12} className="git-repo-marker" />}
+      <span className={"tab-name" + decoration}>{name}</span>
+      {status && status !== "ignored" && (
+        <span className={"git-badge" + decoration} aria-hidden="true">
+          {gitBadgeChar(status, false, scope)}
+        </span>
+      )}
+    </button>
+  );
+});
+
 export function TabBar() {
   const docs = useEditorStore((s) => s.docs);
   const activePath = useEditorStore((s) => s.activePath);
-  const setActive = useEditorStore((s) => s.setActive);
   const closeDoc = useEditorStore((s) => s.closeDoc);
   const closeAllDocs = useEditorStore((s) => s.closeAllDocs);
   const editorPreview = useLayoutStore((s) => s.editorPreview);
@@ -127,21 +186,12 @@ export function TabBar() {
                 }
               }}
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className="tab-label"
-                title={doc.path}
-                onClick={() => setActive(doc.path)}
-              >
-                {isDirty(doc) && (
-                  <span className="tab-dirty" aria-hidden="true">
-                    ●
-                  </span>
-                )}
-                <span className="tab-name">{doc.name}</span>
-              </button>
+              <TabLabel
+                path={doc.path}
+                name={doc.name}
+                active={active}
+                dirty={isDirty(doc)}
+              />
               <button
                 type="button"
                 className="tab-close icon-button"

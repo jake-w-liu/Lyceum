@@ -1,4 +1,4 @@
-// Git decoration state (Zustand) for the file explorer.
+// Git decoration state (Zustand) for Explorer and editor tabs.
 //
 // Holds the working-tree status of changed files (absolute path -> status) plus
 // a derived per-folder rollup so a collapsed directory can show that it contains
@@ -92,19 +92,51 @@ export function computeFolderDecorations(
   return { statuses: folders, scopes: folderScopes };
 }
 
-function ignoredAncestorScope(
-  path: string,
-  files: Record<string, GitFileStatus>,
-  fileScopes: Record<string, GitScope>,
-): GitScope | null {
-  let p = parentOf(path);
-  while (p) {
-    if (files[p] === "ignored") {
-      return fileScopes[p] ?? "workspace";
+// Git only reports changed paths. Index worktree boundaries independently so
+// clean files and ignored descendants also resolve to the closest owner.
+// A refresh replaces the store snapshot, allowing the old index to be collected.
+const repoColors = ["sky", "violet", "mint", "rose", "gold"] as const;
+type Repository = { root: string; color?: (typeof repoColors)[number] };
+const repoIndexes = new WeakMap<GitData, Map<string, Repository>>();
+
+function closestRepo(index: Map<string, Repository>, path: string) {
+  for (let dir = path; dir; dir = parentOf(dir)) {
+    const owner = index.get(dir);
+    if (owner) return owner;
+  }
+  return null;
+}
+
+function repoIndex(data: GitData) {
+  const cached = repoIndexes.get(data);
+  if (cached) return cached;
+  const index = new Map<string, Repository>();
+  // Sort parents before children, independent of filesystem enumeration.
+  // When the palette wraps, never reuse the immediate parent's color.
+  let next = 0;
+  for (const root of [...data.repoRoots].sort()) {
+    if (root === data.rootRepo) {
+      index.set(root, { root });
+      continue;
     }
-    const next = parentOf(p);
-    if (next === p) break;
-    p = next;
+    const parent = closestRepo(index, parentOf(root));
+    if (parent?.color === repoColors[next % repoColors.length]) next++;
+    index.set(root, { root, color: repoColors[next++ % repoColors.length] });
+  }
+  repoIndexes.set(data, index);
+  return index;
+}
+
+export function nestedRepository(data: GitData, path: string) {
+  if (!data.repoRoots.length) return null;
+  const repo = closestRepo(repoIndex(data), path);
+  return repo && repo.root !== data.rootRepo ? repo : null;
+}
+
+function ignoredAncestorScope(data: GitData, path: string): GitScope | null {
+  const roots = repoIndex(data);
+  for (let p = parentOf(path); p && !roots.has(p); p = parentOf(p)) {
+    if (data.files[p] === "ignored") return data.fileScopes[p] ?? "workspace";
   }
   return null;
 }
@@ -118,7 +150,7 @@ export function gitStatusForEntry(
   const folderStatus = isDir ? data.folders[path] ?? null : null;
   if (isDir && folderStatus) return folderStatus;
   if (directStatus) return directStatus;
-  return ignoredAncestorScope(path, data.files, data.fileScopes) ? "ignored" : null;
+  return ignoredAncestorScope(data, path) ? "ignored" : null;
 }
 
 export function gitScopeForEntry(
@@ -131,8 +163,9 @@ export function gitScopeForEntry(
   if (isDir && folderStatus) {
     return data.folderScopes[path] ?? "workspace";
   }
+  if (nestedRepository(data, path)) return "nested";
   if (directStatus) return data.fileScopes[path] ?? "workspace";
-  return ignoredAncestorScope(path, data.files, data.fileScopes) ?? "workspace";
+  return ignoredAncestorScope(data, path) ?? "workspace";
 }
 
 export interface GitData {
@@ -188,12 +221,10 @@ export const useGitStore = create<GitState>()((set) => {
       const res = await gitStatus(root);
       if (!isCurrent()) return;
       const rootRepo = res.rootRepo ?? null;
-      const fileScopes = Object.fromEntries(
-        Object.keys(res.files).map((path) => [
-          path,
-          scopeForRepo(res.fileRepos?.[path], rootRepo),
-        ]),
-      );
+      const fileScopes: Record<string, GitScope> = {};
+      for (const path in res.files) {
+        fileScopes[path] = scopeForRepo(res.fileRepos?.[path], rootRepo);
+      }
       const folders = computeFolderDecorations(res.files, fileScopes);
       set({
         isRepo: res.isRepo,

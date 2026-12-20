@@ -25,6 +25,7 @@ import {
   type DirEntry,
   type MovedPath,
 } from "../lib/ipc";
+import { gitBadgeChar, gitStatusLabel } from "../lib/gitDecorations";
 import { useTreeStore } from "../state/treeStore";
 import {
   confirmDiscard,
@@ -32,6 +33,7 @@ import {
   useEditorStore,
 } from "../state/editorStore";
 import {
+  nestedRepository,
   gitScopeForEntry,
   gitStatusForEntry,
   useGitStore,
@@ -54,56 +56,6 @@ const RENAME_CLICK_DELAY_MS = 400;
 // Edit→Paste menu item delivers only the event). Pastes arriving within this
 // window are repeats of the same press, not a second intentional paste.
 const PASTE_EVENT_DEDUP_MS = 400;
-
-// VS Code-style badge for a changed entry: files get a letter, folders a dot.
-// Nested-repository entries use lowercase letters and a hollow dot so the
-// workspace-vs-nested distinction does not rely on color alone (and stays
-// readable for color-blind users and on selected rows).
-function gitBadgeChar(status: string, isDir: boolean, scope: GitScope): string {
-  const nested = scope === "nested";
-  if (isDir) return nested ? "○" : "●";
-  const ch = (() => {
-    switch (status) {
-      case "modified":
-        return "M";
-      case "added":
-        return "A";
-      case "untracked":
-        return "U";
-      case "deleted":
-        return "D";
-      case "renamed":
-        return "R";
-      case "conflict":
-        return "C";
-      default:
-        return "";
-    }
-  })();
-  return nested ? ch.toLowerCase() : ch;
-}
-
-function gitStatusLabel(status: string, scope: GitScope = "workspace"): string {
-  const prefix = scope === "nested" ? "Nested repo " : "";
-  switch (status) {
-    case "modified":
-      return `${prefix}Modified`;
-    case "added":
-      return `${prefix}Added`;
-    case "untracked":
-      return `${prefix}Untracked`;
-    case "deleted":
-      return `${prefix}Deleted`;
-    case "renamed":
-      return `${prefix}Renamed`;
-    case "conflict":
-      return `${prefix}Conflict`;
-    case "ignored":
-      return `${prefix}Ignored`;
-    default:
-      return "";
-  }
-}
 
 // Join a parent directory and a child name without ever doubling the separator
 // (e.g. a parent of "/" must yield "/name", not "//name").
@@ -508,12 +460,12 @@ function TreeNode({
   // A directory that is itself a nested repository root gets a permanent
   // branch marker so the boundary of a nested repo is visible even when the
   // repo is clean (no status to decorate).
-  const isNestedRepoRoot = useGitStore(
-    (s) =>
-      entry.isDir &&
-      s.rootRepo !== entry.path &&
-      s.repoRoots.includes(entry.path),
-  );
+  const repoColor = useGitStore((s) => {
+    if (!entry.isDir) return undefined;
+    const repo = nestedRepository(s, entry.path);
+    return repo?.root === entry.path ? repo.color : undefined;
+  });
+  const isNestedRepoRoot = !!repoColor;
   const [renaming, setRenaming] = useState(false);
   const selected = selectedPaths.includes(entry.path);
   const displayScope: GitScope = isNestedRepoRoot ? "nested" : gitScope;
@@ -793,6 +745,7 @@ function TreeNode({
                 `git-badge${gitClass}` +
                 (isNestedRepoRoot && !gitStatus ? " git-scope-nested" : "")
               }
+              data-repo-color={repoColor}
               aria-hidden="true"
             >
               {isNestedRepoRoot && (
@@ -1122,42 +1075,6 @@ export function Explorer({ rootPath, onOpenFile }: ExplorerProps) {
   useEffect(() => {
     if (rootLoadedAtNonce !== refreshNonce) loadInto(rootPath, refreshNonce);
   }, [rootPath, rootLoadedAtNonce, refreshNonce]);
-
-  // Refresh git decorations on workspace open and after any tree mutation
-  // (create/rename/delete/move all bump refreshNonce).
-  useEffect(() => {
-    void useGitStore.getState().refresh();
-  }, [rootPath, refreshNonce]);
-
-  // Refresh when the window regains focus (catches external edits, terminal
-  // git commands, branch switches, etc.). The DOM window "focus" event does not
-  // reliably fire on macOS WKWebView OS-window activation, so use Tauri's native
-  // window-focus event as the primary signal and keep the DOM listener as a
-  // fallback (and for tests / plain-browser dev where getCurrentWindow throws).
-  useEffect(() => {
-    const refresh = () => void useGitStore.getState().refresh();
-    window.addEventListener("focus", refresh);
-    let disposed = false;
-    let unlistenNative: (() => void) | undefined;
-    void (async () => {
-      try {
-        const off = await getCurrentWindow().onFocusChanged(
-          ({ payload: focused }) => {
-            if (focused) refresh();
-          },
-        );
-        if (disposed) off();
-        else unlistenNative = off;
-      } catch {
-        /* not inside Tauri (tests / browser): the DOM listener is the fallback */
-      }
-    })();
-    return () => {
-      disposed = true;
-      window.removeEventListener("focus", refresh);
-      unlistenNative?.();
-    };
-  }, []);
 
   // Cache the OS pasteboard's file list so paste enablement is synchronous.
   // Refresh on mount and window focus (the board may have changed in another

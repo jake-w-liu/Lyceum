@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { type UnlistenFn } from "@tauri-apps/api/event";
 import type { Event } from "@tauri-apps/api/event";
 import { listenScoped } from "../lib/windowEvents";
@@ -27,6 +28,47 @@ function normalizedRoot(path: string | null): string {
 export function useWorkspaceFileWatcher(): void {
   const rootPath = useWorkspaceStore((s) => s.rootPath);
 
+  // Refresh when the window regains focus (catches external edits, terminal
+  // git commands, branch switches, etc.). The DOM window "focus" event does not
+  // reliably fire on macOS WKWebView OS-window activation, so use Tauri's native
+  // window-focus event as the primary signal and keep the DOM listener as a
+  // fallback (and for tests / plain-browser dev where getCurrentWindow throws).
+  useEffect(() => {
+    if (!rootPath) return;
+    const refresh = () => {
+      if (useWorkspaceStore.getState().rootPath === rootPath) {
+        void useGitStore.getState().refresh();
+      }
+    };
+    // Tabs outlive Explorer. Subscribe once per workspace even if the sidebar
+    // is hidden or showing search. Mutations and manual refresh bump the nonce.
+    const unsubscribe = useTreeStore.subscribe((state, previous) => {
+      if (state.refreshNonce !== previous.refreshNonce) refresh();
+    });
+    window.addEventListener("focus", refresh);
+    let disposed = false;
+    let unlistenNative: (() => void) | undefined;
+    void (async () => {
+      try {
+        const off = await getCurrentWindow().onFocusChanged(
+          ({ payload: focused }) => {
+            if (focused) refresh();
+          },
+        );
+        if (disposed) off();
+        else unlistenNative = off;
+      } catch {
+        /* not inside Tauri (tests / browser): the DOM listener is the fallback */
+      }
+    })();
+    return () => {
+      disposed = true;
+      unsubscribe();
+      window.removeEventListener("focus", refresh);
+      unlistenNative?.();
+    };
+  }, [rootPath]);
+
   useEffect(() => {
     if (!rootPath) {
       void unwatchWorkspace().catch(() => {});
@@ -37,7 +79,6 @@ export function useWorkspaceFileWatcher(): void {
     let unlisten: UnlistenFn | undefined;
     let refreshTimer = 0;
     const pendingPaths = new Set<string>();
-    let pendingGitRefresh = false;
     let pendingTreeRefresh = false;
     let reloadAllOpenDocs = false;
 
@@ -63,7 +104,6 @@ export function useWorkspaceFileWatcher(): void {
       const rescan = event.payload.rescan === true;
       reloadAllOpenDocs ||= rescan;
       const gitChanged = Boolean(event.payload.gitChanged);
-      pendingGitRefresh ||= gitChanged;
       pendingTreeRefresh ||= rescan || event.payload.paths.length > 0 || !gitChanged;
       clearRefreshTimer();
       refreshTimer = window.setTimeout(() => {
@@ -71,10 +111,8 @@ export function useWorkspaceFileWatcher(): void {
         const paths = reloadAllOpenDocs
           ? useEditorStore.getState().docs.map((doc) => doc.path)
           : Array.from(pendingPaths);
-        const refreshGit = pendingGitRefresh;
         const refreshTree = pendingTreeRefresh;
         pendingPaths.clear();
-        pendingGitRefresh = false;
         pendingTreeRefresh = false;
         reloadAllOpenDocs = false;
         if (
@@ -86,8 +124,10 @@ export function useWorkspaceFileWatcher(): void {
         if (refreshTree) {
           useTreeStore.getState().refresh();
           void reloadOpenEditorPaths(paths);
+        } else {
+          // Git-only notifications have no tree refresh to trigger the query.
+          void useGitStore.getState().refresh();
         }
-        if (refreshGit) void useGitStore.getState().refresh();
       }, REFRESH_DEBOUNCE_MS);
     };
 
@@ -111,7 +151,7 @@ export function useWorkspaceFileWatcher(): void {
         }
         unlisten = fn;
       } catch {
-        /* not running inside Tauri */
+        if (!disposed) void useGitStore.getState().refresh();
         return;
       }
 
@@ -123,6 +163,9 @@ export function useWorkspaceFileWatcher(): void {
       } catch {
         /* not running inside Tauri or watcher unavailable */
       }
+      // Initial Git discovery also registers any external metadata belonging
+      // to linked checkouts. The workspace watch must be ready to receive it.
+      if (!disposed) void useGitStore.getState().refresh();
     })();
 
     return () => {

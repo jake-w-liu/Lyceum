@@ -4,6 +4,7 @@ import {
   computeFolders,
   gitScopeForEntry,
   gitStatusForEntry,
+  nestedRepository,
   initialGitData,
   parentOf,
   useGitStore,
@@ -56,6 +57,60 @@ describe("parentOf", () => {
     );
     expect(parentOf("\\\\server\\share")).toBe("");
     expect(parentOf("\\\\server\\share\\")).toBe("");
+  });
+});
+
+describe("repository boundaries", () => {
+  it.each(["/w", "C:\\w", "\\\\server\\share\\w", "\\\\?\\C:\\w"])(
+    "recognizes clean nested files at %s without matching a sibling prefix",
+    (root) => {
+      const sep = root.includes("\\") ? "\\" : "/";
+      const child = root + sep + "pkg";
+      const data = {
+        ...initialGitData,
+        rootRepo: root,
+        repoRoots: [root, child],
+      };
+      expect(gitScopeForEntry(data, child + sep + "clean.ts", false)).toBe(
+        "nested",
+      );
+      expect(
+        gitScopeForEntry(data, child + "-other" + sep + "file.ts", false),
+      ).toBe("workspace");
+    },
+  );
+
+  it("keeps every nested owner distinct from its parent after palette reuse", () => {
+    const roots = [
+      "/w",
+      "/w/a",
+      "/w/a/b",
+      "/w/a/c",
+      "/w/a/d",
+      "/w/a/e",
+      "/w/a/z",
+    ];
+    const data = { ...initialGitData, rootRepo: "/w", repoRoots: roots };
+    const colors = roots.map(
+      (path) => nestedRepository(data, path + "/file")?.color,
+    );
+    expect(colors[0]).toBeUndefined();
+    expect(new Set(colors.slice(1, 6)).size).toBe(5);
+    expect(colors.slice(2)).not.toContain(colors[1]);
+    const plain = { ...initialGitData, repoRoots: ["/plain/pkg"] };
+    expect(nestedRepository(plain, "/plain/pkg/main")?.root).toBe("/plain/pkg");
+    expect(nestedRepository(plain, "/plain/other")).toBeNull();
+  });
+
+  it("stops inheriting an outer ignore at a closer repository root", () => {
+    const data: GitData = {
+      ...initialGitData,
+      rootRepo: "/w",
+      repoRoots: ["/w", "/w/pkg"],
+      files: { "/w/pkg": "ignored" },
+    };
+    expect(gitStatusForEntry(data, "/w/pkg/clean.ts", false)).toBeNull();
+    expect(gitScopeForEntry(data, "/w/pkg/clean.ts", false)).toBe("nested");
   });
 });
 

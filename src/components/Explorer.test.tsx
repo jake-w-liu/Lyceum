@@ -229,6 +229,7 @@ describe("Explorer", () => {
       files: { "/ws/src/main.tsx": "modified" },
       fileRepos: { "/ws/src/main.tsx": "/ws/src" },
     });
+    await useGitStore.getState().refresh();
 
     render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
     const srcLabel = await screen.findByText("src");
@@ -267,6 +268,7 @@ describe("Explorer", () => {
       files: {},
       fileRepos: {},
     });
+    await useGitStore.getState().refresh();
 
     render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
     const srcLabel = await screen.findByText("src");
@@ -300,6 +302,7 @@ describe("Explorer", () => {
         "/ws/src": ROOT,
       },
     });
+    await useGitStore.getState().refresh();
 
     const { container } = render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
     const readmeLabel = await screen.findByText("README.md");
@@ -331,6 +334,7 @@ describe("Explorer", () => {
         "/ws/src/main.tsx": ROOT,
       },
     });
+    await useGitStore.getState().refresh();
 
     render(<Explorer rootPath={ROOT} onOpenFile={() => {}} />);
     const srcLabel = await screen.findByText("src");

@@ -76,6 +76,18 @@ describe("readPdfTextContent", () => {
     expect(content.lang).toBe("en");
   });
 
+  it("cancels the PDF.js worker stream with an Error even for a non-error abort", async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    const stream = new ReadableStream({ cancel });
+    const page = { streamTextContent: () => stream } as unknown as PDFPageProxy;
+    const reading = readPdfTextContent(page, {}, controller.signal);
+    controller.abort("page left viewport");
+    await expect(reading).rejects.toBe("page left viewport");
+    expect(cancel).toHaveBeenCalledWith(expect.any(Error));
+    expect(stream.locked).toBe(false);
+  });
+
   it("releases the reader lock when streaming fails", async () => {
     const failure = new Error("stream failed");
     const releaseLock = vi.fn();

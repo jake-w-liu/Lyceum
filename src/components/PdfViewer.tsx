@@ -31,6 +31,7 @@ import type { PDFLinkService } from "pdfjs-dist/types/web/pdf_link_service";
 import * as pdfjsLib from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
+import { pdfDestination, type PdfDestination } from "../lib/pdfDestination";
 import { readFileBytes } from "../lib/ipc";
 import { usePreviewStore, type PdfFitMode } from "../state/previewStore";
 import { Icon } from "./Icon";
@@ -75,8 +76,10 @@ type WebKitGestureEvent = Event & {
 
 type PdfDestArray = unknown[];
 
-type PdfDestCommand = {
-  name?: string;
+type PageJump = {
+  pageNumber: number;
+  requestId: number;
+  destination?: PdfDestination;
 };
 
 type PageRefs = MutableRefObject<Map<number, HTMLDivElement>>;
@@ -105,6 +108,7 @@ function fallbackVisiblePages(center: number, numPages: number): Set<number> {
 
 type ViewportAnchor = {
   pageNumber: number;
+  scrollTop: number;
   ratioY: number;
   gapY: number;
   ratioX: number;
@@ -115,10 +119,12 @@ type PdfLinkHandlers = {
   getPage: () => number;
   getPagesCount: () => number;
   scrollToPage: (pageNumber: number) => void;
+  navigation: MutableRefObject<number>;
   scrollToDestination: (
     pageNumber: number,
-    destArray: PdfDestArray | null,
-  ) => void;
+    destArray: PdfDestArray,
+    requestId: number,
+  ) => Promise<void>;
 };
 
 function scheduleFrame(cb: FrameRequestCallback): number {
@@ -229,20 +235,11 @@ function captureViewportAnchor(
   const insideY = Math.min(height, Math.max(0, relativeY));
   return {
     pageNumber,
+    scrollTop: wrap.scrollTop,
     ratioY: insideY / height,
     gapY: relativeY - insideY,
     ratioX: Math.min(1, Math.max(0, (viewportX - offset.left) / width)),
   };
-}
-
-function destinationCommand(destArray: PdfDestArray | null): string | null {
-  const command = destArray?.[1] as PdfDestCommand | undefined;
-  return typeof command?.name === "string" ? command.name : null;
-}
-
-function destinationNumber(destArray: PdfDestArray, index: number): number | null {
-  const value = destArray[index];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function isPdfRefProxy(value: unknown): value is RefProxy {
@@ -343,6 +340,10 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
   async goToDestination(dest: string | PdfDestArray): Promise<void> {
     const pdf = this.handlers.current.getPdf();
     if (!pdf) return;
+    // Claim navigation before resolving either the name or page reference.
+    // Both may finish long after another link or user gesture has won.
+    const { navigation } = this.handlers.current;
+    const requestId = ++navigation.current;
     let explicitDest: PdfDestArray | null;
     try {
       explicitDest =
@@ -353,11 +354,11 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
       console.warn(`Unable to resolve PDF destination "${String(dest)}":`, error);
       return;
     }
-    if (!Array.isArray(explicitDest)) return;
+    if (navigation.current !== requestId || !Array.isArray(explicitDest)) return;
 
     const pageNumber = await this.pageNumberFromDestination(pdf, explicitDest);
-    if (!pageNumber) return;
-    this.handlers.current.scrollToDestination(pageNumber, explicitDest);
+    if (!pageNumber || navigation.current !== requestId) return;
+    await this.handlers.current.scrollToDestination(pageNumber, explicitDest, requestId);
   }
 
   goToPage(val: number | string): void {
@@ -374,13 +375,7 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
     _options: object = {},
   ): void {
     if (!Number.isInteger(pageNumber)) return;
-    this.handlers.current.scrollToDestination(pageNumber, [
-      null,
-      { name: "XYZ" },
-      x,
-      y,
-      null,
-    ]);
+    void this.goToDestination([pageNumber - 1, { name: "XYZ" }, x, y, null]);
   }
 
   async getAttachmentContent(id: string): Promise<CatalogAttachmentContent> {
@@ -397,7 +392,7 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
   addLinkAttributes(
     link: HTMLAnchorElement,
     url: string,
-    newWindow = false,
+    _newWindow = false,
   ): void {
     if (!url || typeof url !== "string") return;
     if (!this.externalLinkEnabled || !isAllowedExternalUrl(url)) {
@@ -414,7 +409,7 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
     }
     link.href = url;
     link.title = url;
-    link.target = newWindow ? "_blank" : "_blank";
+    link.target = "_blank";
     link.rel = "noopener noreferrer nofollow";
     link.addEventListener("click", (event) => {
       event.preventDefault();
@@ -482,7 +477,12 @@ class LocalPdfLinkService implements LocalPdfLinkServiceContract {
     } else if (Number.isInteger(destRef)) {
       pageNumber = (destRef as number) + 1;
     }
-    if (!pageNumber || pageNumber < 1 || pageNumber > this.pagesCount) {
+    if (
+      !pageNumber ||
+      !Number.isInteger(pageNumber) ||
+      pageNumber < 1 ||
+      pageNumber > this.pagesCount
+    ) {
       return null;
     }
     return pageNumber;
@@ -504,8 +504,9 @@ const PdfPage = memo(function PdfPage({
   linkService,
   searchQuery,
   highlights,
-  initialSize,
+  size,
   onSize,
+  onRevealMatch,
 }: {
   doc: PDFDocumentProxy;
   pageNumber: number;
@@ -515,7 +516,8 @@ const PdfPage = memo(function PdfPage({
   linkService: LocalPdfLinkService;
   searchQuery: string;
   highlights: PageHighlight[] | undefined;
-  initialSize: PageSize;
+  size: PageSize;
+  onRevealMatch: (pageNumber: number, box: HTMLElement) => void;
   onSize: (pageNumber: number, size: PageSize) => void;
 }) {
   const elRef = useRef<HTMLDivElement | null>(null);
@@ -523,28 +525,15 @@ const PdfPage = memo(function PdfPage({
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const annotationLayerRef = useRef<HTMLDivElement | null>(null);
   const highlightLayerRef = useRef<HTMLDivElement | null>(null);
-  // Intrinsic page size (scale 1); drives the placeholder box before render.
-  const [size, setSize] = useState(initialSize);
   const [renderError, setRenderError] = useState<string | null>(null);
   // True once this page's text layer is in the DOM, so search highlights can be
   // measured against it. Reset whenever the page re-renders or is released.
   const [textReady, setTextReady] = useState(false);
 
-  // A path can change without remounting the viewer component. Apply the new
-  // document's preloaded dimensions before paint so stale page boxes never
-  // flash or move the scroll position.
-  useLayoutEffect(() => {
-    setSize((prev) =>
-      prev.w === initialSize.w && prev.h === initialSize.h
-        ? prev
-        : initialSize,
-    );
-  }, [initialSize]);
-
   // Register the element so the parent can observe it and scroll to it. Runs
   // before the parent's observer effect (child effects fire first), so the map
   // is populated when the observer starts.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const map = pageRefs.current;
     const el = elRef.current;
     if (el) map.set(pageNumber, el);
@@ -580,15 +569,9 @@ const PdfPage = memo(function PdfPage({
         if (cancelled) return;
         renderedPage = pdfPage;
         const viewport = pdfPage.getViewport({ scale: zoom });
-        const baseViewport = pdfPage.getViewport({ scale: 1 });
-        // Only update when the intrinsic size actually changed: an equal-valued
-        // setState still creates a new object and would fire onResized (the parent
-        // re-pin), spuriously yanking the scroll on a release+re-render.
-        setSize((prev) =>
-          prev.w === baseViewport.width && prev.h === baseViewport.height
-            ? prev
-            : { w: baseViewport.width, h: baseViewport.height },
-        );
+        const baseViewport = zoom === 1 ? viewport : pdfPage.getViewport({ scale: 1 });
+        // One source of truth for placeholders and rendered boxes. The parent
+        // can now position a jump against the measured box in the same commit.
         onSize(pageNumber, {
           w: baseViewport.width,
           h: baseViewport.height,
@@ -599,8 +582,11 @@ const PdfPage = memo(function PdfPage({
         if (!canvas || !textLayerElement || !annotationLayerElement) return;
         textLayerElement.replaceChildren();
         annotationLayerElement.replaceChildren();
-        textLayerElement.style.setProperty("--scale-factor", String(zoom));
-        annotationLayerElement.style.setProperty("--scale-factor", String(zoom));
+        // PDF.js measures DOM layers in unrotated user space. The canvas
+        // viewport already includes UserUnit, but CSS needs it explicitly.
+        const scale = String(zoom * (viewport.userUnit ?? 1));
+        textLayerElement.style.setProperty("--scale-factor", scale);
+        annotationLayerElement.style.setProperty("--scale-factor", scale);
 
         if (!canvas.getContext("2d")) throw new Error("Canvas unavailable");
         // Render at the device pixel ratio so pages are crisp on HiDPI/Retina
@@ -614,76 +600,63 @@ const PdfPage = memo(function PdfPage({
           viewport.height,
           window.devicePixelRatio || 1,
         );
-        canvas.width = Math.floor(viewport.width * outputScale);
-        canvas.height = Math.floor(viewport.height * outputScale);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
-        const transform =
-          outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : undefined;
+        canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
+        canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        // Account for rounding each physical dimension independently.
+        const sx = canvas.width / viewport.width;
+        const sy = canvas.height / viewport.height;
+        const transform = sx === 1 && sy === 1 ? undefined : [sx, 0, 0, sy, 0, 0];
 
         task = pdfPage.render({ canvas, viewport, transform });
-        // Observe render failure immediately. Text extraction runs before the
-        // combined await below, so cancellation during that window must not
-        // leave RenderTask.promise rejected without a handler.
-        const canvasRenderResult = task.promise.then(
-          () => ({ error: null }),
-          (error: unknown) => ({ error }),
-        );
-        // Match PDF.js's full viewer text path. Marked-content boundaries keep
-        // the DOM reading order intact for selection across separately emitted
-        // spans, while normalization is deferred until copy time.
-        const textContent = await readPdfTextContent(pdfPage, {
-          includeMarkedContent: true,
-          disableNormalization: true,
-        }, reading.signal);
-        if (cancelled) return;
-        textLayer = new pdfjsLib.TextLayer({
-          container: textLayerElement,
-          textContentSource: textContent,
-          viewport,
-        });
-        const annotations = await pdfPage.getAnnotations({ intent: "display" });
-        if (cancelled) return;
-        const annotationViewport = viewport.clone({ dontFlip: true });
-        // AnnotationLayer's public type names PDF.js's full PDFLinkService,
-        // while this compact adapter implements the same annotation-facing API
-        // without importing the full viewer bundle.
-        const annotationLinkService = linkService as unknown as PDFLinkService;
-        annotationLayer = new pdfjsLib.AnnotationLayer({
-          div: annotationLayerElement,
-          accessibilityManager: null,
-          annotationCanvasMap: null,
-          annotationEditorUIManager: null,
-          page: pdfPage,
-          viewport: annotationViewport,
-          structTreeLayer: null,
-          commentManager: null,
-          linkService: annotationLinkService,
-          annotationStorage: doc.annotationStorage,
-        });
-        const renderTextLayer = async (): Promise<void> => {
-          await textLayer!.render();
-          if (!cancelled) {
-            unregisterTextSelection =
-              registerPdfTextSelection(textLayerElement);
-          }
+        // Keep canvas, selection and links independent. Damaged or slow text
+        // streams must not leave an otherwise readable page without links.
+        const renderText = async () => {
+          const textContent = await readPdfTextContent(pdfPage, {
+            includeMarkedContent: true,
+            disableNormalization: true,
+          }, reading.signal);
+          if (cancelled) return;
+          textLayer = new pdfjsLib.TextLayer({
+            container: textLayerElement,
+            textContentSource: textContent,
+            viewport,
+          });
+          await textLayer.render();
+          if (cancelled) return;
+          unregisterTextSelection = registerPdfTextSelection(textLayerElement);
+          setTextReady(true);
         };
-        const [canvasResult] = await Promise.all([
-          canvasRenderResult,
-          renderTextLayer(),
-          annotationLayer.render({
-            annotations,
-            viewport: annotationViewport,
+        const renderAnnotations = async () => {
+          const annotations = await pdfPage.getAnnotations({ intent: "display" });
+          if (cancelled) return;
+          const annotationViewport = viewport.clone({ dontFlip: true });
+          // PDF.js types require the full viewer's service. The adapter covers
+          // the annotation-facing methods without loading that bundle.
+          const options = {
             div: annotationLayerElement,
             page: pdfPage,
-            linkService: annotationLinkService,
+            viewport: annotationViewport,
+            linkService: linkService as unknown as PDFLinkService,
             annotationStorage: doc.annotationStorage,
+          };
+          annotationLayer = new pdfjsLib.AnnotationLayer({
+            ...options,
+            accessibilityManager: null,
+            annotationCanvasMap: null,
+            annotationEditorUIManager: null,
+            structTreeLayer: null,
+            commentManager: null,
+          });
+          await annotationLayer.render({
+            ...options,
+            annotations,
             renderForms: true,
             enableScripting: false,
-          }),
-        ]);
-        if (canvasResult.error) throw canvasResult.error;
-        if (!cancelled) setTextReady(true);
+          });
+        };
+        await Promise.all([task.promise, renderText(), renderAnnotations()]);
       } catch (e) {
         if (!cancelled) {
           setRenderError(e instanceof Error ? e.message : String(e));
@@ -738,8 +711,8 @@ const PdfPage = memo(function PdfPage({
     layer.appendChild(boxes);
     // Nudge the active match into view. `nearest` is a no-op when it's already
     // visible, so navigating within one screenful doesn't jolt the scroll.
-    activeBox?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [textReady, searchQuery, highlights, zoom]);
+    if (activeBox) onRevealMatch(pageNumber, activeBox);
+  }, [textReady, searchQuery, highlights, zoom, onRevealMatch, pageNumber]);
 
   return (
     <div
@@ -845,10 +818,13 @@ export default function PdfViewer({ path }: { path: string }) {
   const gestureScaleRef = useRef(1);
   const restoredRef = useRef(false);
   const pendingAnchorRef = useRef<ViewportAnchor | null>(null);
-  const pendingDestinationRef = useRef<{
-    pageNumber: number;
-    destArray: PdfDestArray | null;
+  const [jump, setJump] = useState<PageJump | null>(null);
+  // Centering a near-top link can leave part of the preceding page visible.
+  // Retain the explicit destination until the reader moves away from it.
+  const placedJumpRef = useRef<{
     requestId: number;
+    scrollTop: number;
+    zoom: number;
   } | null>(null);
   const navigationRequestRef = useRef(0);
   const pageStateRef = useRef(saved?.page ?? 1);
@@ -885,6 +861,10 @@ export default function PdfViewer({ path }: { path: string }) {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [matches, setMatches] = useState<PdfMatch[]>([]);
+  const pendingMatchRef = useRef<{
+    pageNumber: number;
+    requestId: number;
+  } | null>(null);
   const [activeMatch, setActiveMatch] = useState(-1);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -902,7 +882,7 @@ export default function PdfViewer({ path }: { path: string }) {
   // the wrong heights for every page above the target and lands off-target,
   // then visibly shifts as the real sizes stream in.
   const commonPageSize = useMemo(
-    () => Object.values(pageSizes)[0] ?? FALLBACK_SIZE,
+    () => pageSizes[1] ?? Object.values(pageSizes)[0] ?? FALLBACK_SIZE,
     [pageSizes],
   );
 
@@ -918,29 +898,26 @@ export default function PdfViewer({ path }: { path: string }) {
     visiblePagesRef.current = visiblePages;
   }, [visiblePages]);
 
-  const scrollToPage = useCallback(
-    (target: number) => {
-      navigationRequestRef.current += 1;
-      pendingDestinationRef.current = null;
-      const pageNumber = clampPage(target, numPages);
-      const wrap = scrollRef.current;
-      const pageEl = pageRefs.current.get(pageNumber);
-      setVisiblePages((prev) =>
-        typeof IntersectionObserver === "undefined"
-          ? fallbackVisiblePages(pageNumber, numPages)
-          : new Set(prev).add(pageNumber),
-      );
-      setPage(pageNumber);
-      if (!wrap || !pageEl) return;
-      const padding = scrollPadding(wrap);
-      const offset = pageOffset(wrap, pageEl);
-      wrap.scrollTop = Math.max(0, offset.top - padding.top);
-      // Refresh the re-pin anchor immediately rather than waiting for the
-      // scroll event: a page-size commit landing in that gap would otherwise
-      // re-pin to the pre-jump position and undo the navigation.
-      scrollAnchorRef.current = captureViewportAnchor(wrap, pageRefs, numPages);
+  const navigate = useCallback(
+    (next: PageJump) => {
+      pendingAnchorRef.current = null;
+      setJump(next);
+      if (typeof IntersectionObserver === "undefined") {
+        setVisiblePages(fallbackVisiblePages(next.pageNumber, numPages));
+      }
     },
     [numPages],
+  );
+
+  const scrollToPage = useCallback(
+    (target: number) => {
+      if (!numPages) return;
+      navigate({
+        pageNumber: clampPage(target, numPages),
+        requestId: ++navigationRequestRef.current,
+      });
+    },
+    [navigate, numPages],
   );
 
   const updateCurrentPageFromScroll = useCallback(() => {
@@ -951,6 +928,12 @@ export default function PdfViewer({ path }: { path: string }) {
     // jsdom/hidden layouts have no usable offsets; keep the explicit/restored
     // page instead of deriving a bogus value from zero-sized boxes.
     if (!first || first.offsetHeight <= 0) return;
+    const placed = placedJumpRef.current;
+    if (placed && placed.scrollTop === wrap.scrollTop) return;
+    if (placed?.requestId === navigationRequestRef.current) {
+      navigationRequestRef.current += 1;
+    }
+    placedJumpRef.current = null;
     const target = wrap.scrollTop + padding.top;
     // Page boxes are in document order. Binary search their layout offsets
     // instead of forcing getBoundingClientRect on every page every frame.
@@ -969,10 +952,16 @@ export default function PdfViewer({ path }: { path: string }) {
   const setZoomPreservingAnchor = useCallback(
     (nextZoom: (current: number) => number) => {
       const wrap = scrollRef.current;
+      // A centered destination is a stronger anchor than the topmost
+      // visible page (which can be its predecessor). Reposition it at the
+      // new scale instead of restoring two competing anchors.
+      const placed = placedJumpRef.current;
+      const pinned = placed && wrap && placed.scrollTop === wrap.scrollTop;
       pendingAnchorRef.current =
-        wrap && numPages > 0
+        !pinned && wrap && numPages > 0
           ? captureViewportAnchor(wrap, pageRefs, numPages)
           : null;
+      if (!pinned) placedJumpRef.current = null;
       setZoom((current) => {
         const next = clampZoom(nextZoom(current));
         if (next === current) pendingAnchorRef.current = null;
@@ -986,191 +975,64 @@ export default function PdfViewer({ path }: { path: string }) {
   // the page no longer snaps back on the next layout resize.
   const manualZoom = useCallback(
     (next: (current: number) => number) => {
+      navigationRequestRef.current += 1;
       setFitMode("none");
       setZoomPreservingAnchor(next);
     },
     [setZoomPreservingAnchor],
   );
 
-  const destinationZoom = useCallback(
-    (pageNumber: number, destArray: PdfDestArray | null): number | null => {
-      const wrap = scrollRef.current;
-      const pageEl = pageRefs.current.get(pageNumber);
-      if (!wrap || !pageEl || !destArray) return null;
-      const command = destinationCommand(destArray);
-      const padding = scrollPadding(wrap);
-      const baseWidth = Math.max(1, pageEl.offsetWidth / zoom);
-      const baseHeight = Math.max(1, pageEl.offsetHeight / zoom);
-      const availableWidth = Math.max(1, wrap.clientWidth - padding.left * 2);
-      const availableHeight = Math.max(1, wrap.clientHeight - padding.top * 2);
-
-      switch (command) {
-        case "XYZ": {
-          const scale = destinationNumber(destArray, 4);
-          return scale && scale > 0 ? clampZoom(scale) : null;
-        }
-        case "Fit":
-        case "FitB":
-          return clampZoom(
-            Math.min(availableWidth / baseWidth, availableHeight / baseHeight),
-          );
-        case "FitH":
-        case "FitBH":
-          return clampZoom(availableWidth / baseWidth);
-        case "FitV":
-        case "FitBV":
-          return clampZoom(availableHeight / baseHeight);
-        case "FitR": {
-          const x1 = destinationNumber(destArray, 2);
-          const y1 = destinationNumber(destArray, 3);
-          const x2 = destinationNumber(destArray, 4);
-          const y2 = destinationNumber(destArray, 5);
-          if (x1 === null || y1 === null || x2 === null || y2 === null) {
-            return null;
-          }
-          const rectWidth = Math.max(1, Math.abs(x2 - x1));
-          const rectHeight = Math.max(1, Math.abs(y2 - y1));
-          return clampZoom(
-            Math.min(availableWidth / rectWidth, availableHeight / rectHeight),
-          );
-        }
-        default:
-          return null;
-      }
-    },
-    [zoom],
-  );
-
-  const performDestinationScroll = useCallback(
-    async (
-      pageNumber: number,
-      destArray: PdfDestArray | null,
-      requestId: number,
-    ) => {
-      const wrap = scrollRef.current;
-      const pageEl = pageRefs.current.get(pageNumber);
-      const pdf = docRef.current;
-      if (!wrap || !pageEl || navigationRequestRef.current !== requestId) return;
-
-      let left = 0;
-      let top = 0;
-      const command = destinationCommand(destArray);
-      if (pdf && destArray && command) {
-        try {
-          const pdfPage = await pdf.getPage(pageNumber);
-          const viewport = pdfPage.getViewport({ scale: zoom });
-          const baseViewport = pdfPage.getViewport({ scale: 1 });
-          switch (command) {
-            case "XYZ": {
-              const x = destinationNumber(destArray, 2) ?? 0;
-              const y = destinationNumber(destArray, 3) ?? baseViewport.height;
-              [left, top] = viewport.convertToViewportPoint(x, y);
-              break;
-            }
-            case "FitH":
-            case "FitBH": {
-              const y = destinationNumber(destArray, 2) ?? baseViewport.height;
-              [, top] = viewport.convertToViewportPoint(0, y);
-              break;
-            }
-            case "FitV":
-            case "FitBV": {
-              const x = destinationNumber(destArray, 2) ?? 0;
-              [left] = viewport.convertToViewportPoint(x, baseViewport.height);
-              break;
-            }
-            case "FitR": {
-              const x = destinationNumber(destArray, 2) ?? 0;
-              const y = destinationNumber(destArray, 3) ?? baseViewport.height;
-              const x2 = destinationNumber(destArray, 4) ?? x;
-              const y2 = destinationNumber(destArray, 5) ?? y;
-              const a = viewport.convertToViewportPoint(x, y);
-              const b = viewport.convertToViewportPoint(x2, y2);
-              left = Math.min(a[0], b[0]);
-              top = Math.min(a[1], b[1]);
-              break;
-            }
-            case "Fit":
-            case "FitB":
-            default:
-              break;
-          }
-        } catch {
-          // Destination coordinates are best-effort; page-level jump still works.
-        }
-      }
-
-      // PDF page lookup is asynchronous. A wheel/pointer/key gesture or a newer
-      // navigation while it was pending owns the viewport and must win.
-      if (navigationRequestRef.current !== requestId) return;
-
-      const padding = scrollPadding(wrap);
-      const offset = pageOffset(wrap, pageEl);
-      // pdf.js clamps destination offsets at 0 (allowNegativeOffset is off): a
-      // dest pointing above the page top must land on the page top, not inside
-      // the previous page (which would also misreport the current page).
-      // Point destinations (XYZ/FitH/FitBH/FitR) name a spot inside the page —
-      // center it vertically instead of pinning it to the top edge, where an
-      // already-on-screen target produces no visible motion and reads as
-      // "the link did nothing". Whole-page/edge fits (Fit/FitB/FitV/FitBV)
-      // keep the top-pinned page layout.
-      const pointDest =
-        command === "XYZ" ||
-        command === "FitH" ||
-        command === "FitBH" ||
-        command === "FitR";
-      const centerOffset = pointDest
-        ? Math.max(0, (wrap.clientHeight - padding.top) / 2)
-        : 0;
-      wrap.scrollTop = Math.max(
-        0,
-        offset.top + Math.max(0, top) - padding.top - centerOffset,
-      );
-      const availableWidth = Math.max(
-        1,
-        wrap.clientWidth - padding.left * 2,
-      );
-      // A narrow page is centered by its auto margins and has no meaningful
-      // horizontal destination. Applying its centered offset as scrollLeft
-      // shifts it to the left and leaves a blank strip on the right. Only honor
-      // destination x-coordinates when the page genuinely overflows the pane.
-      wrap.scrollLeft =
-        offset.width > availableWidth
-          ? Math.max(0, offset.left + Math.max(0, left) - padding.left)
-          : 0;
-      setPage(pageNumber);
-      // Same eager-anchor rule as scrollToPage: pin the destination, not the
-      // spot we just left, if a page-size commit lands before the scroll event.
-      scrollAnchorRef.current = captureViewportAnchor(
-        wrap,
-        pageRefs,
-        numPages,
-      );
-    },
-    [numPages, zoom],
-  );
+  const recordPageSize = useCallback((pageNumber: number, size: PageSize) => {
+    if (
+      !Number.isFinite(size.w) ||
+      !Number.isFinite(size.h) ||
+      size.w <= 0 ||
+      size.h <= 0
+    ) {
+      return;
+    }
+    setPageSizes((current) => {
+      const previous = current[pageNumber];
+      if (previous?.w === size.w && previous.h === size.h) return current;
+      return { ...current, [pageNumber]: size };
+    });
+  }, []);
 
   const scrollToDestination = useCallback(
-    (target: number, destArray: PdfDestArray | null) => {
-      const pageNumber = clampPage(target, numPages);
-      const requestId = ++navigationRequestRef.current;
-      setVisiblePages((prev) => new Set(prev).add(pageNumber));
-      setPage(pageNumber);
-      // A fit mode owns the zoom: an equation/link jump keeps fitting the pane
-      // and only scrolls to the target. Honor an explicit destination zoom
-      // (Fit*/XYZ links) only when the user is not currently in a fit mode.
-      const nextZoom =
-        fitModeRef.current !== "none"
-          ? null
-          : destinationZoom(pageNumber, destArray);
-      if (nextZoom !== null && nextZoom !== zoom) {
-        pendingDestinationRef.current = { pageNumber, destArray, requestId };
-        setZoom(nextZoom);
+    async (pageNumber: number, dest: PdfDestArray, requestId: number) => {
+      const pdf = docRef.current;
+      if (!pdf) return;
+      let viewport;
+      try {
+        const target = await pdf.getPage(pageNumber);
+        viewport = target.getViewport({ scale: 1 });
+      } catch (error) {
+        // Leave the target page accessible, including its inline render error.
+        console.warn("Unable to measure PDF destination:", error);
+      }
+      const wrap = scrollRef.current;
+      if (
+        !wrap ||
+        navigationRequestRef.current !== requestId ||
+        docRef.current !== pdf
+      )
+        return;
+      if (!viewport) {
+        navigate({ pageNumber, requestId });
         return;
       }
-      void performDestinationScroll(pageNumber, destArray, requestId);
+      const padding = scrollPadding(wrap);
+      const width = wrap.clientWidth - 2 * padding.left;
+      const height = wrap.clientHeight - 2 * padding.top;
+      const destination = pdfDestination(viewport, dest, width, height);
+      recordPageSize(pageNumber, { w: viewport.width, h: viewport.height });
+      // A user-selected fit mode takes precedence over a destination scale.
+      if (fitModeRef.current === "none" && destination.zoom !== null) {
+        setZoom(destination.zoom);
+      }
+      navigate({ pageNumber, requestId, destination });
     },
-    [destinationZoom, numPages, performDestinationScroll, zoom],
+    [navigate, recordPageSize],
   );
 
   const linkHandlersRef = useRef<PdfLinkHandlers>({
@@ -1178,13 +1040,15 @@ export default function PdfViewer({ path }: { path: string }) {
     getPage: () => 1,
     getPagesCount: () => 0,
     scrollToPage: () => {},
-    scrollToDestination: () => {},
+    navigation: navigationRequestRef,
+    scrollToDestination: async () => {},
   });
   linkHandlersRef.current = {
     getPdf: () => docRef.current,
     getPage: () => pageStateRef.current,
     getPagesCount: () => numPages,
     scrollToPage,
+    navigation: navigationRequestRef,
     scrollToDestination,
   };
   const linkServiceRef = useRef<LocalPdfLinkService | null>(null);
@@ -1193,10 +1057,13 @@ export default function PdfViewer({ path }: { path: string }) {
   }
   const linkService = linkServiceRef.current;
 
-  const applyGestureScale = useCallback((scale: number) => {
-    if (!Number.isFinite(scale) || scale <= 0) return;
-    manualZoom((current) => current * scale);
-  }, [manualZoom]);
+  const applyGestureScale = useCallback(
+    (scale: number) => {
+      if (!Number.isFinite(scale) || scale <= 0) return;
+      manualZoom((current) => current * scale);
+    },
+    [manualZoom],
+  );
 
   // Trackpad pinch-zoom (Safari/WebKit gesture events) over the scroll area.
   useEffect(() => {
@@ -1281,6 +1148,7 @@ export default function PdfViewer({ path }: { path: string }) {
     })();
     return () => {
       cancelled = true;
+      navigationRequestRef.current += 1;
       if (loadingTask && !loadingTask.destroyed) {
         void loadingTask.destroy().catch((error) => {
           console.warn("Failed to destroy PDF loading task:", error);
@@ -1292,25 +1160,6 @@ export default function PdfViewer({ path }: { path: string }) {
     };
   }, [path]);
 
-  const recordPageSize = useCallback(
-    (pageNumber: number, size: PageSize) => {
-      if (
-        !Number.isFinite(size.w) ||
-        !Number.isFinite(size.h) ||
-        size.w <= 0 ||
-        size.h <= 0
-      ) {
-        return;
-      }
-      setPageSizes((current) => {
-        const previous = current[pageNumber];
-        if (previous?.w === size.w && previous.h === size.h) return current;
-        return { ...current, [pageNumber]: size };
-      });
-    },
-    [],
-  );
-
   // Once the page count is known, seed the restored page (so it renders without
   // waiting for the observer) and scroll to it after the first paint.
   useEffect(() => {
@@ -1321,7 +1170,10 @@ export default function PdfViewer({ path }: { path: string }) {
     setVisiblePages((prev) => new Set(prev).add(start));
     let frame = 0;
     if (start > 1) {
-      frame = scheduleFrame(() => scrollToPage(start));
+      const requestId = navigationRequestRef.current;
+      frame = scheduleFrame(() => {
+        if (requestId === navigationRequestRef.current) scrollToPage(start);
+      });
     }
     return () => {
       if (frame) cancelFrame(frame);
@@ -1385,12 +1237,12 @@ export default function PdfViewer({ path }: { path: string }) {
     // destination lookup so it cannot complete later and jump back.
     const cancelPendingNavigation = () => {
       navigationRequestRef.current += 1;
-      pendingDestinationRef.current = null;
     };
     wrap.addEventListener("scroll", scheduleUpdate, { passive: true });
     wrap.addEventListener("wheel", cancelPendingNavigation, { passive: true });
-    wrap.addEventListener("pointerdown", cancelPendingNavigation, { passive: true });
-    scheduleUpdate();
+    wrap.addEventListener("pointerdown", cancelPendingNavigation, {
+      passive: true,
+    });
     return () => {
       wrap.removeEventListener("scroll", scheduleUpdate);
       wrap.removeEventListener("wheel", cancelPendingNavigation);
@@ -1421,16 +1273,62 @@ export default function PdfViewer({ path }: { path: string }) {
     updateCurrentPageFromScroll();
   }, [zoom, updateCurrentPageFromScroll]);
 
+  // Lay out the measured page at the requested scale before scrolling. Repeat
+  // when estimates above it settle, unless the reader has since moved away.
   useLayoutEffect(() => {
-    const pending = pendingDestinationRef.current;
-    if (!pending) return;
-    pendingDestinationRef.current = null;
-    void performDestinationScroll(
-      pending.pageNumber,
-      pending.destArray,
-      pending.requestId,
+    const wrap = scrollRef.current;
+    if (!jump || !wrap) return;
+    const { requestId, pageNumber, destination } = jump;
+    const placed = placedJumpRef.current;
+    if (placed?.requestId === requestId) {
+      // Zoom can clamp scrollTop as the document shrinks. A change at the
+      // same scale means the reader scrolled before our next animation frame.
+      if (placed.zoom === zoom && placed.scrollTop !== wrap.scrollTop) {
+        placedJumpRef.current = null;
+        if (navigationRequestRef.current === requestId)
+          navigationRequestRef.current += 1;
+        return;
+      }
+    } else if (requestId !== navigationRequestRef.current) {
+      return;
+    }
+    const el = pageRefs.current.get(pageNumber);
+    if (!el) return;
+    const padding = scrollPadding(wrap);
+    const offset = pageOffset(wrap, el);
+    const availableWidth = Math.max(0, wrap.clientWidth - 2 * padding.left);
+    const center = destination?.center;
+    const shiftY =
+      center === "both"
+        ? wrap.clientHeight / 2
+        : center === "vertical"
+          ? Math.max(padding.top, (wrap.clientHeight + padding.top) / 2)
+          : padding.top;
+    wrap.scrollTop = Math.max(
+      0,
+      offset.top + (destination?.top ?? 0) * zoom - shiftY,
     );
-  }, [zoom, performDestinationScroll]);
+    if (offset.width <= availableWidth) {
+      wrap.scrollLeft = 0;
+    } else if (placed?.requestId !== requestId || placed.zoom !== zoom) {
+      const shiftX = center === "both" ? wrap.clientWidth / 2 : padding.left;
+      // A wider neighbor must not allow scrolling past this page's right edge.
+      wrap.scrollLeft = Math.max(
+        0,
+        Math.min(
+          destination
+            ? offset.left + destination.left * zoom - shiftX
+            : wrap.scrollLeft,
+          offset.left + offset.width - availableWidth - padding.left,
+        ),
+      );
+    }
+    // Publish the page only once its jump has committed. An earlier scroll
+    // frame may still have read the old offsets while the lookup was pending.
+    setPage(pageNumber);
+    placedJumpRef.current = { requestId, scrollTop: wrap.scrollTop, zoom };
+    scrollAnchorRef.current = captureViewportAnchor(wrap, pageRefs, numPages);
+  }, [jump, zoom, pageSizes, numPages]);
 
   // Keep the viewport pinned when a page box is measured/resized. WKWebView has
   // no CSS scroll anchoring, so when a page above the viewport changes size
@@ -1442,7 +1340,13 @@ export default function PdfViewer({ path }: { path: string }) {
   useLayoutEffect(() => {
     const wrap = scrollRef.current;
     const anchor = scrollAnchorRef.current;
-    if (!wrap || !anchor) return;
+    if (
+      !wrap ||
+      !anchor ||
+      placedJumpRef.current ||
+      wrap.scrollTop !== anchor.scrollTop
+    )
+      return;
     const pageEl = pageRefs.current.get(anchor.pageNumber);
     if (!pageEl) return;
     const padding = scrollPadding(wrap);
@@ -1455,6 +1359,7 @@ export default function PdfViewer({ path }: { path: string }) {
     // events and, under fixed test layouts, move nothing.
     if (Math.abs(nextTop - wrap.scrollTop) > 0.5) {
       wrap.scrollTop = nextTop;
+      anchor.scrollTop = wrap.scrollTop;
     }
   }, [pageSizes]);
 
@@ -1510,9 +1415,13 @@ export default function PdfViewer({ path }: { path: string }) {
         try {
           const pdfPage = await pdf.getPage(n);
           if (signal.aborted) return [];
-          const content = await readPdfTextContent(pdfPage, {
-            disableNormalization: true,
-          }, signal);
+          const content = await readPdfTextContent(
+            pdfPage,
+            {
+              disableNormalization: true,
+            },
+            signal,
+          );
           pages.push(buildPageIndex(n, content));
         } catch {
           if (signal.aborted) return [];
@@ -1566,11 +1475,30 @@ export default function PdfViewer({ path }: { path: string }) {
   // highlight layer's scrollIntoView nudges the match back, a visible jolt. If
   // the page is already on screen, the per-page highlight scrollIntoView alone
   // brings the specific match into view without resetting scroll.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    pendingMatchRef.current = null;
     if (activeMatch < 0 || activeMatch >= matches.length) return;
     const target = matches[activeMatch].pageNumber;
     if (!visiblePagesRef.current.has(target)) scrollToPage(target);
+    else navigationRequestRef.current += 1;
+    pendingMatchRef.current = {
+      pageNumber: target,
+      requestId: navigationRequestRef.current,
+    };
   }, [activeMatch, matches, scrollToPage]);
+
+  // A zoom, re-render or virtualized remount repaints the highlights, but
+  // only a new Find selection should take control of the viewport.
+  const revealMatch = useCallback((target: number, box: HTMLElement) => {
+    const pending = pendingMatchRef.current;
+    if (
+      pending?.pageNumber !== target ||
+      pending.requestId !== navigationRequestRef.current
+    )
+      return;
+    pendingMatchRef.current = null;
+    box.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, []);
 
   // Focus the input each time the find bar opens.
   useEffect(() => {
@@ -1631,7 +1559,6 @@ export default function PdfViewer({ path }: { path: string }) {
       event.key === " ";
     if (isScrollKey && !isTextEntry) {
       navigationRequestRef.current += 1;
-      pendingDestinationRef.current = null;
       // The focusable root is not itself scrollable and the scroll pane is a
       // descendant rather than an ancestor, so key scrolling only reaches it
       // when applied manually. Interactive children keep their native key
@@ -1683,7 +1610,10 @@ export default function PdfViewer({ path }: { path: string }) {
         );
       }
     }
-    if ((event.metaKey || event.ctrlKey) && (event.key === "f" || event.key === "F")) {
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      (event.key === "f" || event.key === "F")
+    ) {
       event.preventDefault();
       setFindOpen(true);
       findInputRef.current?.select();
@@ -1712,44 +1642,22 @@ export default function PdfViewer({ path }: { path: string }) {
     [setZoomPreservingAnchor],
   );
 
-  // Re-apply the active fit from the current pane + already-measured page size.
-  // Called by the ResizeObserver; cached sizes only (no async), so it is safe to
-  // run on every layout change.
-  const reapplyFit = useCallback(() => {
-    const mode = fitModeRef.current;
-    if (mode === "none") return;
-    const base = pageSizes[pageStateRef.current];
-    if (base) applyFit(mode, base);
-  }, [applyFit, pageSizes]);
+  // Refit the actual page on page changes, first measurement and resize.
+  // No second asynchronous lookup can override a later manual zoom.
+  const currentSize = pageSizes[page];
+  useLayoutEffect(() => {
+    const reapply = () => {
+      if (fitMode !== "none" && currentSize) applyFit(fitMode, currentSize);
+    };
+    reapplyFitRef.current = reapply;
+    reapply();
+  }, [applyFit, currentSize, fitMode]);
 
-  useEffect(() => {
-    reapplyFitRef.current = reapplyFit;
-  }, [reapplyFit]);
-
-  // Toolbar fit: remember the mode (so resizes keep fitting) and apply now,
-  // preferring the measured intrinsic size and falling back to pdf.js for a
-  // current page that has not rendered yet.
-  const fitTo = useCallback(
-    async (mode: "width" | "page") => {
-      if (!scrollRef.current) return;
-      setFitMode(mode);
-      const cached = pageSizes[pageStateRef.current];
-      if (cached) {
-        applyFit(mode, cached);
-        return;
-      }
-      const pdf = docRef.current;
-      if (!pdf) return;
-      try {
-        const pdfPage = await pdf.getPage(pageStateRef.current);
-        const base = pdfPage.getViewport({ scale: 1 });
-        applyFit(mode, { w: base.width, h: base.height });
-      } catch {
-        // best-effort
-      }
-    },
-    [applyFit, pageSizes],
-  );
+  const fitTo = (mode: "width" | "page") => {
+    navigationRequestRef.current += 1;
+    setFitMode(mode);
+    if (fitMode === mode && currentSize) applyFit(mode, currentSize);
+  };
 
   const fitWidth = () => void fitTo("width");
   const fitPage = () => void fitTo("page");
@@ -1773,7 +1681,11 @@ export default function PdfViewer({ path }: { path: string }) {
         // focusable), which would leave key scrolling unreachable. Move focus
         // to the viewer root unless the press landed on something interactive.
         const target = event.target as HTMLElement;
-        if (target.closest("input, textarea, button, a, select, [contenteditable]")) {
+        if (
+          target.closest(
+            "input, textarea, button, a, select, [contenteditable]",
+          )
+        ) {
           return;
         }
         rootRef.current?.focus();
@@ -1897,13 +1809,14 @@ export default function PdfViewer({ path }: { path: string }) {
                 doc={doc}
                 pageNumber={n}
                 zoom={zoom}
-                visible={visiblePages.has(n)}
+                visible={n === page || visiblePages.has(n)}
                 pageRefs={pageRefs}
                 linkService={linkService}
                 searchQuery={searchQuery}
                 highlights={highlightsByPage.get(n)}
-                initialSize={pageSizes[n] ?? commonPageSize}
+                size={pageSizes[n] ?? commonPageSize}
                 onSize={recordPageSize}
+                onRevealMatch={revealMatch}
               />
             );
           })}

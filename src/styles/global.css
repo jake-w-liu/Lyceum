@@ -215,26 +215,25 @@ kbd {
 }
 
 /* Git decorations (VS Code-style): tint the filename and show a status badge.
- * The class lives on .tree-label so its color wins over the selected-row color,
- * matching VS Code (decorations persist while the row is selected). */
-.tree-label.git-modified,
-.tree-label.git-renamed {
+ * Color the name itself so the active or selected state keeps its decoration. */
+:is(.tree-label, .tab-name).git-modified,
+:is(.tree-label, .tab-name).git-renamed {
   color: var(--git-modified);
 }
-.tree-label.git-added {
+:is(.tree-label, .tab-name).git-added {
   color: var(--git-added);
 }
-.tree-label.git-untracked {
+:is(.tree-label, .tab-name).git-untracked {
   color: var(--git-untracked);
 }
-.tree-label.git-deleted {
+:is(.tree-label, .tab-name).git-deleted {
   color: var(--git-deleted);
   text-decoration: line-through;
 }
-.tree-label.git-conflict {
+:is(.tree-label, .tab-name).git-conflict {
   color: var(--git-conflict);
 }
-.tree-label.git-ignored {
+:is(.tree-label, .tab-name).git-ignored {
   color: var(--git-ignored);
 }
 .tree-row.git-ignored .tree-row-main {
@@ -246,7 +245,7 @@ kbd {
 .tree-row.git-ignored .tree-label {
   color: var(--git-ignored);
 }
-.tree-label.git-scope-nested.git-ignored {
+:is(.tree-label, .tab-name).git-scope-nested.git-ignored {
   color: var(--git-nested-ignored);
 }
 .tree-row.git-scope-nested.git-ignored .tree-row-main,
@@ -255,20 +254,20 @@ kbd {
 .tree-row.git-scope-nested.git-ignored .tree-label {
   color: var(--git-nested-ignored);
 }
-.tree-label.git-scope-nested.git-modified,
-.tree-label.git-scope-nested.git-renamed {
+:is(.tree-label, .tab-name).git-scope-nested.git-modified,
+:is(.tree-label, .tab-name).git-scope-nested.git-renamed {
   color: var(--git-nested-modified);
 }
-.tree-label.git-scope-nested.git-added {
+:is(.tree-label, .tab-name).git-scope-nested.git-added {
   color: var(--git-nested-added);
 }
-.tree-label.git-scope-nested.git-untracked {
+:is(.tree-label, .tab-name).git-scope-nested.git-untracked {
   color: var(--git-nested-untracked);
 }
-.tree-label.git-scope-nested.git-deleted {
+:is(.tree-label, .tab-name).git-scope-nested.git-deleted {
   color: var(--git-nested-deleted);
 }
-.tree-label.git-scope-nested.git-conflict {
+:is(.tree-label, .tab-name).git-scope-nested.git-conflict {
   color: var(--git-nested-conflict);
 }
 
@@ -322,10 +321,31 @@ kbd {
 .git-badge.git-scope-nested {
   font-style: italic;
 }
-/* The branch marker always keeps the nested-family hue so a status letter
- * next to it still shows the status color. */
-.git-badge .git-repo-marker {
-  color: var(--git-nested-modified);
+/* Repository identity stays visible alongside the changing Git status. */
+[data-repo-color="sky"] { --repo-color: var(--repo-sky); }
+[data-repo-color="violet"] { --repo-color: var(--repo-violet); }
+[data-repo-color="mint"] { --repo-color: var(--repo-mint); }
+[data-repo-color="rose"] { --repo-color: var(--repo-rose); }
+[data-repo-color="gold"] { --repo-color: var(--repo-gold); }
+
+.git-repo-marker,
+.tab-label[data-repo-color] .tab-name:not(.git-scope-nested) {
+  color: var(--repo-color);
+}
+
+.git-repo-marker {
+  flex: none;
+}
+
+/* Keep the owner visible even when two repositories have the same status. */
+.tab-label[data-repo-color] {
+  box-shadow: inset 2px 0 var(--repo-color);
+}
+
+.tab-label .git-badge {
+  min-width: 0;
+  padding: 0;
+  font-size: 11px;
 }
 
 .tree-loading,
@@ -1130,6 +1150,8 @@ kbd {
 .pdf-scroll {
   flex: 1 1 auto;
   overflow: auto;
+  /* The viewer restores its own page anchors as measurements arrive. */
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   /* Load-bearing for JS scroll math: makes this pane the pages' offsetParent,
@@ -1161,6 +1183,27 @@ kbd {
 .pdf-canvas {
   display: block;
   height: fit-content;
+}
+
+/* PDF.js draws the canvas rotated but lays out the other layers in page
+ * coordinates. Rotate the whole layer about its origin, including hit areas. */
+:is(.pdf-text-layer, .pdf-annotation-layer)[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+:is(.pdf-text-layer, .pdf-annotation-layer)[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+:is(.pdf-text-layer, .pdf-annotation-layer)[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}
+.pdf-annotation-layer[data-main-rotation="90"] .norotate {
+  transform: rotate(270deg) translateX(-100%);
+}
+.pdf-annotation-layer[data-main-rotation="180"] .norotate {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+.pdf-annotation-layer[data-main-rotation="270"] .norotate {
+  transform: rotate(90deg) translateY(-100%);
 }
 
 .pdf-text-layer {

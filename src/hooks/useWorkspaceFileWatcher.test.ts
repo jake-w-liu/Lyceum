@@ -72,6 +72,24 @@ describe("useWorkspaceFileWatcher", () => {
     useWorkspaceStore.setState({ rootPath: "/w", pendingOpenPath: null });
   });
 
+  it("keeps Git live without mounting Explorer and releases the listeners", async () => {
+    const { unmount } = renderHook(() => useWorkspaceFileWatcher());
+    await flushPromises();
+    expect(gitStatusMock).toHaveBeenCalledWith("/w");
+    gitStatusMock.mockClear();
+    act(() => { useTreeStore.getState().refresh(); });
+    await flushPromises();
+    expect(gitStatusMock).toHaveBeenCalledTimes(1);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await flushPromises();
+    expect(gitStatusMock).toHaveBeenCalledTimes(2);
+    unmount();
+    useTreeStore.getState().refresh();
+    window.dispatchEvent(new Event("focus"));
+    await flushPromises();
+    expect(gitStatusMock).toHaveBeenCalledTimes(2);
+  });
+
   it("watches the workspace and debounces filesystem events into tree refreshes", async () => {
     const { unmount } = renderHook(() => useWorkspaceFileWatcher());
 
@@ -153,7 +171,8 @@ describe("useWorkspaceFileWatcher", () => {
       kind: "pdf",
     });
     renderHook(() => useWorkspaceFileWatcher());
-    await Promise.resolve();
+    await flushPromises();
+    gitStatusMock.mockClear(); // Account for the initial workspace query separately.
 
     act(() => {
       getListener()?.({
@@ -206,7 +225,8 @@ describe("useWorkspaceFileWatcher", () => {
 
   it("ignores git-only events from a stale workspace root", async () => {
     renderHook(() => useWorkspaceFileWatcher());
-    await Promise.resolve();
+    await flushPromises();
+    gitStatusMock.mockClear(); // Account for the initial workspace query separately.
 
     act(() => {
       getListener()?.({
@@ -247,7 +267,8 @@ describe("useWorkspaceFileWatcher", () => {
 
   it("refreshes git decorations without refreshing the tree for git-only events", async () => {
     renderHook(() => useWorkspaceFileWatcher());
-    await Promise.resolve();
+    await flushPromises();
+    gitStatusMock.mockClear(); // Account for the initial workspace query separately.
 
     act(() => {
       getListener()?.({
@@ -271,6 +292,16 @@ describe("useWorkspaceFileWatcher", () => {
   });
 
   it("clears committed-file decorations after a git-only event", async () => {
+    gitStatusMock.mockResolvedValue({
+      isRepo: true,
+      rootRepo: "/w",
+      repoRoots: ["/w"],
+      files: {},
+      fileRepos: {},
+    });
+    renderHook(() => useWorkspaceFileWatcher());
+    await flushPromises();
+    gitStatusMock.mockClear(); // Account for the initial workspace query separately.
     useGitStore.setState({
       ...initialGitData,
       isRepo: true,
@@ -281,15 +312,6 @@ describe("useWorkspaceFileWatcher", () => {
       folders: { "/w": "modified" },
       folderScopes: { "/w": "workspace" },
     });
-    gitStatusMock.mockResolvedValue({
-      isRepo: true,
-      rootRepo: "/w",
-      repoRoots: ["/w"],
-      files: {},
-      fileRepos: {},
-    });
-    renderHook(() => useWorkspaceFileWatcher());
-    await Promise.resolve();
 
     act(() => {
       getListener()?.({
@@ -312,7 +334,8 @@ describe("useWorkspaceFileWatcher", () => {
 
   it("coalesces visible and git events into one tree refresh and one git refresh", async () => {
     renderHook(() => useWorkspaceFileWatcher());
-    await Promise.resolve();
+    await flushPromises();
+    gitStatusMock.mockClear(); // Account for the initial workspace query separately.
 
     act(() => {
       getListener()?.({

@@ -47,6 +47,26 @@ struct PendingWatcher {
 }
 
 impl WorkspaceWatchManager {
+    // Git discovery runs on a background command and can find worktrees
+    // created after workspace setup. Do not hold the window map lock during
+    // watch registration or teardown.
+    pub(crate) fn watch_nested_git_dirs(&self, label: &str, root: &Path, dirs: HashSet<PathBuf>) {
+        let nested = self.state.lock().ok().and_then(|state| {
+            state
+                .active
+                .get(label)
+                .filter(|watch| watch.root == root)
+                .map(|watch| Arc::clone(&watch.nested_git))
+        });
+        if let Some(nested) = nested {
+            if let Ok(mut active) = nested.lock() {
+                if let Err(err) = active.update(dirs) {
+                    eprintln!("Unable to update nested Git metadata watches: {err}");
+                }
+            }
+        }
+    }
+
     /// Drop all active watchers (called on app exit). Dropping a
     /// `RecommendedWatcher` stops its notify worker threads and releases the
     /// sender feeding its coalescer, which then ends its own current merge
@@ -92,6 +112,52 @@ struct ActiveWatcher {
     watch_id: u64,
     output_flow: Arc<crate::output_flow::OutputFlow>,
     _watcher: RecommendedWatcher,
+    nested_git: Arc<Mutex<NestedGitWatch>>,
+}
+
+/// A linked checkout's .git file can point outside all watched roots. Share
+/// one additional watcher across those metadata directories, only when needed.
+/// Never forward an external path to the editor's file reload queue.
+struct NestedGitWatch {
+    events: std::sync::mpsc::SyncSender<WorkspaceEventPaths>,
+    dirs: HashSet<PathBuf>,
+    watcher: Option<RecommendedWatcher>,
+}
+
+impl NestedGitWatch {
+    fn new(events: std::sync::mpsc::SyncSender<WorkspaceEventPaths>) -> Self {
+        Self {
+            events,
+            dirs: HashSet::new(),
+            watcher: None,
+        }
+    }
+
+    fn update(&mut self, dirs: HashSet<PathBuf>) -> notify::Result<()> {
+        if dirs == self.dirs {
+            return Ok(());
+        }
+        let mut next = None;
+        if !dirs.is_empty() {
+            let events = self.events.clone();
+            let mut watcher =
+                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                    if event.is_ok_and(|event| !ignores_workspace_event_kind(&event.kind)) {
+                        let _ = events.send(WorkspaceEventPaths {
+                            paths: Vec::new(),
+                            git_changed: true,
+                        });
+                    }
+                })?;
+            for dir in &dirs {
+                watcher.watch(dir, RecursiveMode::Recursive)?;
+            }
+            next = Some(watcher);
+        }
+        self.watcher = next;
+        self.dirs = dirs;
+        Ok(())
+    }
 }
 
 impl Drop for ActiveWatcher {
@@ -398,6 +464,7 @@ pub fn watch_workspace(
         watch_id,
         output_flow.clone(),
     );
+    let nested_git = Arc::new(Mutex::new(NestedGitWatch::new(events_tx.clone())));
     let watcher_result =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else { return };
@@ -444,6 +511,7 @@ pub fn watch_workspace(
         watch_id,
         output_flow,
         _watcher: watcher,
+        nested_git,
     };
     // Re-acquire only to install the finished watcher, re-checking the dedup in
     // case a concurrent call already installed an identical one for this label.
@@ -1643,6 +1711,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    #[ignore = "manual integration probe for a linked Git metadata directory"]
+    fn nested_metadata_changes_refresh_git_and_release_the_watch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let (sender, receiver) = fs_event_channel();
+        let mut watch = super::NestedGitWatch::new(sender);
+        watch.update([dir.clone()].into_iter().collect()).unwrap();
+        std::fs::write(dir.join("index"), "changed").unwrap();
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            event(&[], true)
+        );
+        watch.update(Default::default()).unwrap();
+        assert!(watch.watcher.is_none());
+        assert!(watch.dirs.is_empty());
     }
 
     #[test]

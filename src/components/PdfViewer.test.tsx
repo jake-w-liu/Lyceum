@@ -115,6 +115,9 @@ beforeEach(() => {
     const viewport = {
       height: 240 * scale,
       width: 180 * scale,
+      rotation: 0,
+      userUnit: 1,
+      convertToPdfPoint: (x: number, y: number) => [x / scale, 240 - y / scale],
       clone: vi.fn(
         ({ scale: nextScale }: { scale?: number; dontFlip?: boolean } = {}) =>
           pdfMocks.getViewport({ scale: nextScale ?? scale }),
@@ -227,7 +230,7 @@ describe("PdfViewer", () => {
     });
 
     const { container } = render(<PdfViewer path="/w/mixed.pdf" />);
-    await screen.findByLabelText("Page number");
+    await screen.findByLabelText("Page 1 text");
 
     const pages = container.querySelectorAll<HTMLElement>(".pdf-page-layer");
     await waitFor(() => expect(pages[0].style.width).toBe("400px"));
@@ -248,7 +251,7 @@ describe("PdfViewer", () => {
     mockPdfDocument(5);
 
     const { container } = render(<PdfViewer path="/w/fallback-scroll.pdf" />);
-    await screen.findByLabelText("Page number");
+    await screen.findByLabelText("Page 1 text");
     const scroll = container.querySelector(".pdf-scroll") as HTMLDivElement;
     const pages = Array.from(
       container.querySelectorAll<HTMLElement>(".pdf-page-layer"),
@@ -499,6 +502,175 @@ describe("PdfViewer", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(scroll.scrollTop).toBe(77);
+  });
+
+  it.each(["wheel", "new link", "zoom", "keyboard"])(
+    "ignores a late named destination after %s",
+    async (action) => {
+      mockPdfDocument(4);
+      const { container } = render(<PdfViewer path="/w/late.pdf" />);
+      await waitFor(() =>
+        expect(pdfMocks.annotationLayerRender).toHaveBeenCalled(),
+      );
+      const { linkService } = pdfMocks.annotationLayerRender.mock.calls[0][0];
+      let resolve!: (dest: unknown[]) => void;
+      pdfMocks.getDestination.mockReturnValue(
+        new Promise<unknown[]>((done) => {
+          resolve = done;
+        }),
+      );
+      const pending = linkService.goToDestination("slow");
+      const wrap = container.querySelector(".pdf-scroll")!;
+      if (action === "wheel") fireEvent.wheel(wrap, { deltaY: 30 });
+      if (action === "keyboard") fireEvent.keyDown(wrap, { key: "ArrowDown" });
+      if (action === "zoom") fireEvent.click(screen.getByLabelText("Zoom in"));
+      if (action === "new link") {
+        await act(() =>
+          linkService.goToDestination([1, { name: "XYZ" }, 0, 50, null]),
+        );
+      }
+      await act(async () => {
+        resolve([3, { name: "XYZ" }, 0, 150, 3]);
+        await pending;
+      });
+      expect(screen.getByLabelText("Page number")).toHaveValue(
+        action === "new link" ? "2" : "1",
+      );
+      expect(
+        wrap.parentElement?.querySelector(".pdf-zoom-indicator"),
+      ).toHaveTextContent(action === "zoom" ? "125%" : "100%");
+    },
+  );
+
+  it("prevents a delayed indirect reference from replacing a toolbar jump", async () => {
+    mockPdfDocument(4);
+    render(<PdfViewer path="/w/late-ref.pdf" />);
+    await waitFor(() =>
+      expect(pdfMocks.annotationLayerRender).toHaveBeenCalled(),
+    );
+    const { linkService } = pdfMocks.annotationLayerRender.mock.calls[0][0];
+    let resolve!: (page: number) => void;
+    pdfMocks.getPageIndex.mockReturnValue(
+      new Promise<number>((done) => {
+        resolve = done;
+      }),
+    );
+    const pending = linkService.goToDestination([
+      { num: 17, gen: 0 },
+      { name: "XYZ" },
+      10,
+      10,
+      2,
+    ]);
+    await waitFor(() => expect(pdfMocks.getPageIndex).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByLabelText("Next page"));
+    await act(async () => {
+      resolve(3);
+      await pending;
+    });
+    expect(screen.getByLabelText("Page number")).toHaveValue("2");
+  });
+
+  it("uses PDF user units for text and link coordinates at non-default zoom", async () => {
+    mockPdfDocument(1);
+    const getViewport = pdfMocks.getViewport.getMockImplementation()!;
+    pdfMocks.getViewport.mockImplementation((args) => ({
+      ...getViewport(args),
+      userUnit: 2,
+      rotation: 90,
+    }));
+    const { container } = render(<PdfViewer path="/w/units.pdf" />);
+    await waitFor(() =>
+      expect(pdfMocks.annotationLayerRender).toHaveBeenCalled(),
+    );
+    fireEvent.click(screen.getByLabelText("Zoom in"));
+    await waitFor(() =>
+      expect(pdfMocks.annotationLayerRender).toHaveBeenCalledTimes(2),
+    );
+    for (const selector of [".pdf-text-layer", ".pdf-annotation-layer"]) {
+      const el = container.querySelector<HTMLElement>(selector)!;
+      expect(el.style.getPropertyValue("--scale-factor")).toBe("2.5");
+    }
+    for (const rotation of [90, 180, 270]) {
+      expect(globalCss).toContain(
+        `:is(.pdf-text-layer, .pdf-annotation-layer)[data-main-rotation="${rotation}"]`,
+      );
+    }
+  });
+
+  it("uses the destination page's real dimensions when fitting a distant page", async () => {
+    mockPdfDocument(8);
+    const { container } = render(<PdfViewer path="/w/fit-mixed.pdf" />);
+    await waitFor(() =>
+      expect(pdfMocks.annotationLayerRender).toHaveBeenCalled(),
+    );
+    const { linkService } = pdfMocks.annotationLayerRender.mock.calls[0][0];
+    const page = await pdfMocks.getPage(1);
+    pdfMocks.getPage.mockResolvedValue({
+      ...page,
+      getViewport: ({ scale }: { scale: number }) => ({
+        ...pdfMocks.getViewport({ scale }),
+        width: 800 * scale,
+        height: 300 * scale,
+      }),
+    });
+    const wrap = container.querySelector(".pdf-scroll")!;
+    Object.defineProperties(wrap, {
+      clientWidth: { value: 424 },
+      clientHeight: { value: 324 },
+    });
+    const target = container.querySelector('[data-page="8"]')!;
+    Object.defineProperties(target, {
+      offsetWidth: { value: 180 },
+      offsetHeight: { value: 240 },
+    });
+    await act(() => linkService.goToDestination([7, { name: "Fit" }]));
+    await waitFor(() => expect(target).toHaveStyle({ width: "400px" }));
+    expect(screen.getByLabelText("Page number")).toHaveValue("8");
+  });
+
+  it("retains the centered link's page number until manual scrolling", async () => {
+    mockPdfDocument(3);
+    const { container } = render(<PdfViewer path="/w/target.pdf" />);
+    await waitFor(() =>
+      expect(pdfMocks.annotationLayerRender).toHaveBeenCalled(),
+    );
+    const { linkService } = pdfMocks.annotationLayerRender.mock.calls[0][0];
+    const wrap = container.querySelector(".pdf-scroll")!;
+    Object.defineProperty(wrap, "clientHeight", { value: 200 });
+    container
+      .querySelectorAll<HTMLElement>(".pdf-page-layer")
+      .forEach((el, i) => {
+        const top = 12 + i * 252;
+        Object.defineProperties(el, {
+          offsetTop: { value: top },
+          offsetHeight: { value: 240 },
+        });
+        el.getBoundingClientRect = () =>
+          new DOMRect(12, top - wrap.scrollTop, 180, 240);
+      });
+    await act(() =>
+      linkService.goToDestination([1, { name: "XYZ" }, 0, 220, null]),
+    );
+    await waitFor(() => expect(wrap.scrollTop).toBe(178));
+    await act(async () => {
+      fireEvent.scroll(wrap);
+      await new Promise(requestAnimationFrame);
+    });
+    expect(screen.getByLabelText("Page number")).toHaveValue("2");
+    wrap.scrollTop = 100;
+    fireEvent.scroll(wrap);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Page number")).toHaveValue("1"),
+    );
+  });
+
+  it("renders links independently of text extraction", async () => {
+    mockPdfDocument(1);
+    pdfMocks.textContent.mockRejectedValue(new Error("corrupt text"));
+    render(<PdfViewer path="/w/partial.pdf" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("corrupt text");
+    expect(pdfMocks.annotationLayerRender).toHaveBeenCalledOnce();
   });
 
   it("shares a pending page scan and cancels it on close, releasing the canvas on unmount", async () => {
@@ -823,7 +995,7 @@ describe("PdfViewer", () => {
     mockPdfDocument(1);
 
     const { container } = render(<PdfViewer path="/w/centered-zoom.pdf" />);
-    await screen.findByLabelText("Page number");
+    await screen.findByLabelText("Page 1 text");
     const scroll = container.querySelector(".pdf-scroll") as HTMLDivElement;
     const page = container.querySelector('[data-page="1"]') as HTMLElement;
     const paneWidth = 600;

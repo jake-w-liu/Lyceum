@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { initialGitData, useGitStore } from "../state/gitStore";
 import { TabBar } from "./TabBar";
 import { initialEditorData, useEditorStore } from "../state/editorStore";
 import { initialLayoutData, useLayoutStore } from "../state/layoutStore";
@@ -24,6 +25,7 @@ const seed = () => {
 
 beforeEach(() => {
   useEditorStore.setState(initialEditorData, false);
+  useGitStore.setState(initialGitData, false);
   useLayoutStore.setState(initialLayoutData, false);
   useOutputStore.setState(initialOutputData, false);
   runLatexBuildMock.mockClear();
@@ -46,6 +48,81 @@ describe("TabBar", () => {
       "aria-selected",
       "false",
     );
+  });
+
+  it("distinguishes clean parent, nested, sibling and deeper repositories even with identical names", () => {
+    const roots = ["/w", "/w/lib", "/w/lib/deeper", "/w/lib2"];
+    for (const root of roots) {
+      get().openDoc({
+        path: root + "/src/main.ts",
+        content: "",
+        language: "typescript",
+      });
+    }
+    const { container } = render(<TabBar />);
+    act(() =>
+      useGitStore.setState({
+        isRepo: true,
+        rootRepo: "/w",
+        repoRoots: [...roots].reverse(),
+      }),
+    );
+    const [parent, ...nested] = screen.getAllByRole("tab", { name: "main.ts" });
+    expect(parent.querySelector(".git-repo-marker")).toBeNull();
+    const colors = nested.map((tab, i) => {
+      expect(tab).toHaveAttribute(
+        "aria-description",
+        expect.stringContaining(roots[i + 1]),
+      );
+      expect(tab.querySelector(".git-repo-marker")).not.toBeNull();
+      return tab.dataset.repoColor;
+    });
+    expect(new Set(colors).size).toBe(nested.length);
+    expect(colors).not.toContain(undefined);
+    act(() => useGitStore.setState({ repoRoots: roots }));
+    expect(nested.map((tab) => tab.dataset.repoColor)).toEqual(colors);
+    act(() => useGitStore.getState().clear());
+    expect(container.querySelector(".git-repo-marker")).toBeNull();
+  });
+
+  it("shows Git state independently of unsaved edits and active selection", () => {
+    const paths = ["/w/main.ts", "/w/pkg/main.ts", "/w/pkg/out/file.pdf"];
+    for (const path of paths) {
+      get().openDoc({ path, content: "base", language: "typescript" });
+    }
+    get().updateContent(paths[1], "changed");
+    get().setActive(paths[1]);
+    useGitStore.setState({
+      isRepo: true,
+      rootRepo: "/w",
+      repoRoots: ["/w", "/w/pkg"],
+      files: {
+        [paths[0]]: "modified",
+        [paths[1]]: "modified",
+        "/w/pkg/out": "ignored",
+      },
+      fileScopes: {
+        [paths[0]]: "workspace",
+        [paths[1]]: "nested",
+        "/w/pkg/out": "nested",
+      },
+    });
+    render(<TabBar />);
+    const [parent, nested, ignored] = screen.getAllByRole("tab");
+    expect(parent.querySelector(".git-badge")).toHaveTextContent("M");
+    expect(nested.querySelector(".git-badge")).toHaveTextContent("m");
+    expect(nested.querySelector(".tab-name")).toHaveClass(
+      "git-scope-nested",
+      "git-modified",
+    );
+    expect(nested.querySelector(".tab-dirty")).toBeInTheDocument();
+    expect(nested).toHaveAttribute("aria-selected", "true");
+    expect(ignored.querySelector(".tab-name")).toHaveClass("git-ignored");
+    expect(ignored.querySelector(".git-badge")).toBeNull();
+    act(() => useGitStore.setState({ files: {}, fileScopes: {} }));
+    expect(nested.querySelector(".git-badge")).toBeNull();
+    expect(nested.querySelector(".git-repo-marker")).toBeInTheDocument();
+    expect(nested.querySelector(".tab-dirty")).toBeInTheDocument();
   });
 
   it("activates a tab when its label is clicked", async () => {
